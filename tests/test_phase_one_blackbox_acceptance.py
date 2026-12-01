@@ -237,7 +237,7 @@ def test_live_polling_ingests_while_model_is_blocked(tmp_path, monkeypatch):
                     return {"ok": True, "result": []}
                 return {"ok": True, "result": {"message_id": 9001}}
         monkeypatch.setattr(main, "Store", TrackedStore)
-        monkeypatch.setattr(main, "Bot", lambda token: object())
+        monkeypatch.setattr(main, "create_telegram_bot", lambda token: object())
         monkeypatch.setattr(main, "PythonTelegramBotTransport", Network)
         monkeypatch.setattr(main, "build_agent_factory", lambda *a, **k: lambda spec: BlockingAgent())
         config = AppConfig(telegram_token="fake", allowed_chat_ids=(fixtures.TEST_CHAT,),
@@ -336,7 +336,7 @@ def test_live_same_batch_topics_send_independently(tmp_path, monkeypatch):
                 return {"ok": True, "result": True}
 
         monkeypatch.setattr(main, "Store", TrackedStore)
-        monkeypatch.setattr(main, "Bot", lambda token: object())
+        monkeypatch.setattr(main, "create_telegram_bot", lambda token: object())
         monkeypatch.setattr(main, "PythonTelegramBotTransport", Network)
         monkeypatch.setattr(main, "build_agent_factory", lambda *a, **k: lambda spec: Agent())
         config = AppConfig(telegram_token="fake", allowed_chat_ids=(fixtures.TEST_CHAT,),
@@ -445,7 +445,7 @@ def test_live_model_concurrency_is_bounded_across_topics(tmp_path, monkeypatch):
             return bot
 
         monkeypatch.setattr(main, "Store", TrackedStore)
-        monkeypatch.setattr(main, "Bot", lambda token: object())
+        monkeypatch.setattr(main, "create_telegram_bot", lambda token: object())
         monkeypatch.setattr(main, "GroupAgent", build_bot)
         monkeypatch.setattr(main, "PythonTelegramBotTransport", Network)
         monkeypatch.setattr(main, "build_agent_factory", lambda *a, **k: lambda spec: Agent())

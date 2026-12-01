@@ -186,12 +186,15 @@ anything. The model is still called, the decisions are still recorded, the sends
 are logged instead of performed.
 
 Run `python -m app.main --tui --dry-run` to open the full-screen management
-panel. On Windows, use `.\run-fox.ps1 -Tui -DryRun`. Click a tab or press `1`–`6`
-to switch views. Click a topic, or press `/` to find it by chat title, chat ID,
-or topic ID. In the outbox, press `f` or click a filter to find pending,
-in-flight, failed, or unconfirmed sends. Select a send or memory and press
-`Enter` for details. `Esc` returns to the list. Press `?` for keys,
-`r` to refresh, or `q` to confirm shutdown.
+panel. On Windows, use `.\run-fox.ps1 -Tui -DryRun`. The Chinese overview (总览) shows
+whether Telegram is receiving updates, what the model is doing, and the latest
+decision and send. When the model chose to stay quiet and supplied a reason,
+the overview shows that reason. Press `/` to find a conversation by chat title,
+chat ID, or topic ID.
+
+Click a tab or press `1`–`6` to switch views. On the send page (发送), press `f`
+to filter by status. Press `Enter` to open a send or memory, and `Esc` to go back.
+Press `?` for keys, `r` to refresh, or `q` to confirm shutdown.
 
 Press `p` to pause or resume sends across all topics. Ingest and autonomous
 decisions continue, and an already claimed send can finish. On resume, the

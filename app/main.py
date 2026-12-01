@@ -28,15 +28,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from telegram import Bot
-
 from . import logwatch
 from .agent import NervipulsaAgent, ScriptedAgent
 from .bot import GroupAgent
 from .console import Console
 from .config import AppConfig, load_config, load_profile, load_system_prompt
 from .store import Store
-from .telegram import PythonTelegramBotTransport, TelegramClient, TransportError
+from .telegram import PythonTelegramBotTransport, TelegramClient, TransportError, create_telegram_bot
 from .turns import TurnManager
 
 
@@ -276,7 +274,7 @@ async def run_live(config: AppConfig, system_prompt: str, *,
         return 2
 
     store = Store(config.db_path)
-    bot_api = Bot(config.telegram_token)
+    bot_api = create_telegram_bot(config.telegram_token)
     transport = PythonTelegramBotTransport(bot_api)
     client = TelegramClient(transport, dry_run=config.dry_run)
 
@@ -301,7 +299,8 @@ async def run_live(config: AppConfig, system_prompt: str, *,
     # other group message never reaches the process. Autonomous participation
     # depends on seeing ordinary conversation, so say so loudly instead of
     # silently behaving like a mention-only bot.
-    if me.get("can_read_all_group_messages") is False:
+    privacy_restricted = me.get("can_read_all_group_messages") is False
+    if privacy_restricted:
         print(
             "WARNING: privacy mode is ON - Telegram will only deliver mentions and\n"
             "         replies. Ordinary group messages will never arrive, so the\n"
@@ -326,6 +325,7 @@ async def run_live(config: AppConfig, system_prompt: str, *,
         ),
         bot_user_id=bot_user_id if isinstance(bot_user_id, int) else None,
     )
+    bot.stats.telegram_privacy_restricted = privacy_restricted
     await bot.start()
 
     stop = asyncio.Event()
@@ -352,7 +352,6 @@ async def run_live(config: AppConfig, system_prompt: str, *,
     # The outbox pause leaves polling and durable ingress running.
     offset = store.get_update_cursor()
     log = logging.getLogger(__name__)
-    consecutive_failures = 0
     status_seconds = getattr(config, "log_status_seconds", 0) or 0
     last_status = 0.0
 
@@ -398,7 +397,6 @@ async def run_live(config: AppConfig, system_prompt: str, *,
                 stop_task.cancel()
                 await asyncio.gather(stop_task, return_exceptions=True)
                 offset, tick = await poll_task
-                consecutive_failures = 0
 
                 # Drain a backlog without letting repeated empty polls block
                 # model scheduling or the stop signal.
@@ -416,16 +414,17 @@ async def run_live(config: AppConfig, system_prompt: str, *,
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                consecutive_failures += 1
+                bot.stats.record_poll_failure("processing")
                 log.error("poll cycle failed (%d in a row; stage=poll error_type=%s)",
-                          consecutive_failures, type(exc).__name__)
-                delay = min(30.0, 2.0 ** min(consecutive_failures, 4))
+                          bot.stats.poll_failures, type(exc).__name__)
+            else:
+                log_poll_ingress(tick, paused=bot.stats.paused)
+            if bot.stats.poll_failures:
+                delay = 2.0 ** min(bot.stats.poll_failures, 4)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
-                continue
-            log_poll_ingress(tick, paused=bot.stats.paused)
         graceful = True
     finally:
         stop.set()

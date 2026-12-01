@@ -5,18 +5,21 @@ import asyncio
 import logging
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
+from nervipulsa.ports import ModelResponse, ToolCall
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.utils import get_cwidth
 
 from app import fixtures, logwatch, main
 from app.bot import GroupAgent
 from app.panel import _Panel
 from app.store import StoredMessage
-from app.telegram import SendOutcome, SendStatus, TelegramClient
+from app.telegram import SendOutcome, SendStatus, TelegramClient, TransportError
 from conftest import run
 
 
@@ -95,7 +98,7 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
         def click(pipe, label):
             for row, line in enumerate(frame.splitlines(), 1):
                 if label in line:
-                    column = line.index(label) + 1
+                    column = get_cwidth(line[:line.index(label)]) + 1
                     pipe.send_text(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
                     return
             raise AssertionError(f"{label!r} is not visible:\n{frame}")
@@ -105,24 +108,24 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
             panel.app.after_render += capture
             task = asyncio.create_task(panel.run())
             try:
-                await visible("This process", "Dry run", "Inbox 30")
+                await visible("现在在做什么", "模拟发送", "30 条记录尚未处理完")
                 if columns == 112:
-                    click(pipe, "2 Inbox")
-                    await visible("Pending observations", "Deployers / #22")
+                    click(pipe, "2 收件")
+                    await visible("尚未处理完的记录", "Deployers / #22")
                     click(pipe, "Deployers / #22")
                 else:
                     pipe.send_text("2/missing")
-                    await visible("No matching topics")
+                    await visible("没有匹配的会话")
                     pipe.send_text("\x7f" * len("missing") + "deployers 22\r")
-                selected = await visible("Showing Deployers / #22", "Selected topic inbox")
+                selected = await visible("正在查看 Deployers / #22", "Selected topic inbox")
                 assert "Sibling topic inbox" not in selected
                 pipe.send_text("3")
-                outbox = await visible("Selected topic outbox", "Pending sends 31")
+                outbox = await visible("Selected topic outbox", "待发及发送中")
                 assert "Sibling topic outbox" not in outbox
                 assert "Unconfirmed deployment" not in outbox
 
                 if columns == 112:
-                    click(pipe, "Failed / unknown")
+                    click(pipe, "失败、未确认及取消")
                 else:
                     pipe.send_text("ff")
                 filtered = await visible("Latest failure", "Unconfirmed deployment")
@@ -131,23 +134,23 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                     click(pipe, "Unconfirmed deployment")
                 else:
                     pipe.send_text("\x1b[B\r")
-                await visible("Action a-unknown", "Attempts 1", "Telegram did not confirm delivery")
+                await visible("发送记录 a-unknown", "尝试 1 次", "Telegram did not confirm delivery")
                 pipe.send_text("\x1b[F")
                 await visible("Final delivery text")
                 pipe.send_text("\x1b")
-                await visible("› unknown", "Latest failure")
+                await visible("› Telegram 未确认送达", "Latest failure")
 
                 pipe.send_text("5\r")
-                await visible("staging-timezone r2", "source seq=27", "revision 1 active: Staging runs on UTC")
+                await visible("记忆 ID  staging-timezone", "消息 #27", "第 1 版   有效   Staging runs on UTC")
                 pipe.send_text("\x1b")
-                await visible("Accepted history", "› experience r2")
+                await visible("最近事件", "› 经验  第 2 版")
                 pipe.send_text("r")
-                await visible("Refreshed")
+                await visible("已刷新")
 
                 pipe.send_text("p")
-                await visible("Sends paused", "New sends held. Ingest continues.")
+                await visible("发送已暂停", "已暂停新发送，Bot 仍在收取和处理消息。")
                 pipe.send_text("p")
-                await visible("Sends enabled", "Delivery resumed.")
+                assert "发送已暂停" not in await visible("已恢复发送，Bot 会重新检查待发回复。")
 
                 logger = logging.getLogger(__name__)
                 logger.warning("sibling event %s", logwatch.scope(chat, fixtures.TOPIC_A))
@@ -156,9 +159,9 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                 assert "sibling event" not in await visible("selected event")
 
                 pipe.send_text("q")
-                await visible("Stop the bot?")
+                await visible("停止 Bot？")
                 pipe.send_text("n")
-                await visible("/ Find topic")
+                await visible("/ 查找会话")
                 assert not stop.is_set()
                 pipe.send_text("qy")
                 await task
@@ -168,6 +171,59 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                 await task
 
     run(asyncio.wait_for(scenario(), timeout=8))
+
+
+def test_overview_distinguishes_receive_failure_from_a_saved_silence(config, store, transport, monkeypatch):
+    chat, topic = fixtures.TEST_CHAT, fixtures.TOPIC_A
+    record_message(store, 1, topic, "First message")
+    activation = SimpleNamespace(id="old-activation")
+    response = ModelResponse(content="", model="scripted", tool_calls=[ToolCall(
+        id="finish", name="finish_silently", arguments={"reason": "群友已经回答。"},
+    )])
+    store.commit_autonomous_response(chat, topic, activation, response)
+    workflow = store.open_workflow(chat_id=chat, topic_id=topic, first_sequence=1,
+                                   last_sequence=1, workflow_id="old-workflow")
+    store.close_workflow(workflow, "completed", outcome="silent",
+                         detail={"activations": [{"activation_id": activation.id}]})
+
+    async def failed_poll(**_kwargs):
+        raise TransportError(kind="indeterminate", detail="pool unavailable", category="pool_timeout")
+
+    async def scenario():
+        bot = make_bot(config, store, transport)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            panel = _Panel(bot, config, asyncio.Event())
+            panel._refresh()
+            panel._select_scope((chat, topic))
+            with monkeypatch.context() as patch:
+                patch.setattr(bot.client, "get_updates", failed_poll)
+                offset, _ = await bot.poll_once(offset=42)
+            assert offset == 42
+            panel._before_render(panel.app)
+            status = "".join(text for _, text in panel._telegram_status())
+            overview = "\n".join(row.text for row in panel.rows)
+            assert "收取异常（连接池超时，连续 1 次）" in status
+            assert "Telegram 的新消息可能还没进来" in overview
+            assert "看过后决定不回复" in overview
+            assert "模型说明  群友已经回答。" in overview
+
+            await bot.poll_once(offset=offset)
+            store.add_wait(wait_id="timer", chat_id=chat, topic_id=topic, kind="until",
+                           due_at=time.time() + 300, purpose="等部署窗口再检查")
+            panel._before_render(panel.app)
+            status = "".join(text for _, text in panel._telegram_status())
+            overview = "\n".join(row.text for row in panel.rows)
+            assert "Telegram 正在收取更新" in status and "上次成功" in status
+            assert "收取异常" not in overview
+            assert "等部署窗口再检查" in overview
+
+            record_message(store, 2, topic, "New message")
+            store.open_workflow(chat_id=chat, topic_id=topic, first_sequence=2,
+                                last_sequence=2, workflow_id="processing-new-message")
+            panel._refresh()
+            assert any("模型正在处理本轮" in row.text for row in panel.rows)
+
+    run(scenario())
 
 
 def test_delivery_pause_leaves_new_claims_pending_and_resume_checks_freshness(config, store, transport):

@@ -102,6 +102,14 @@ class BotStats:
     last_tick: TickStats | None = None
     paused: bool = False
     proactive_enabled: bool = False
+    last_poll_success: float | None = None
+    poll_error: str | None = None
+    poll_failures: int = 0
+    telegram_privacy_restricted: bool = False
+
+    def record_poll_failure(self, reason: str) -> None:
+        self.poll_error = reason
+        self.poll_failures += 1
 
     def absorb(self, tick: TickStats) -> None:
         self.ticks += 1
@@ -397,11 +405,13 @@ class GroupAgent:
             # error is retried. `TransportError` already carries that
             # classification - dropping it turned a diagnosable failure into a
             # repeated "TransportError".
-            category = getattr(exc, "category", None)
+            error_category = getattr(exc, "category", None)
+            category = safe_error_category(error_category if isinstance(error_category, str) else None)
             status = getattr(exc, "status", None)
+            self.stats.record_poll_failure("conflict" if status == 409 else category)
             detail = str(getattr(exc, "detail", "") or "")[:300]
             log.warning("getUpdates failed (error_type=%s category=%s status=%s)%s",
-                        type(exc).__name__, category or "unknown", status,
+                        type(exc).__name__, category, status,
                         f": {detail}" if detail else "")
             tick.errors += 1
             self.stats.absorb(tick)
@@ -431,6 +441,9 @@ class GroupAgent:
         for effect in after_commit:
             effect()
 
+        self.stats.last_poll_success = time.time()
+        self.stats.poll_error = None
+        self.stats.poll_failures = 0
         if background:
             self.schedule_turns()
         else:

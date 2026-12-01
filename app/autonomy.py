@@ -216,10 +216,30 @@ class AutonomousLoop:
         self._last_activity[key] = now
         self._wake.set()
 
+    def _batch_ready(self, key: tuple[int, int | None], now: float, pending: int) -> bool:
+        opened = self._batch_started[key]
+        last = self._last_activity.get(key, opened)
+        return (pending >= self.max_batch_observations or now - last >= self.idle_seconds
+                or now - opened >= self.max_batch_seconds)
+
+    def queue_status(self, chat_id: int, topic_id: int | None, pending: int) -> str:
+        """Report why a topic with unprocessed input is still queued."""
+        key = (chat_id, topic_id)
+        now = self._monotonic()
+        if now < self._retry_after.get(key, 0.0):
+            return "retry"
+        if key in self._batch_started and not self._batch_ready(key, now, pending):
+            return "collecting"
+        return "queued"
+
+    def action_is_throttled(self, action_id: str) -> bool:
+        """Whether the last delivery check held this action for rate limits."""
+        return action_id in self._throttled_actions
+
     def _batches(self, now: float) -> list[tuple[int, int | None]]:
         """Scopes ready by a full batch, idle window, or maximum age."""
         ready: list[tuple[int, int | None]] = []
-        for key, opened in list(self._batch_started.items()):
+        for key in list(self._batch_started):
             rows = self.store.pending_observations(
                 key[0], key[1], limit=self.max_batch_observations
             )
@@ -229,11 +249,7 @@ class AutonomousLoop:
                 continue
             if now < self._retry_after.get(key, 0.0):
                 continue
-            last_at = self._last_activity.get(key, opened)
-            idle = now - last_at
-            age = now - opened
-            full = len(rows) >= self.max_batch_observations
-            if full or idle >= self.idle_seconds or age >= self.max_batch_seconds:
+            if self._batch_ready(key, now, len(rows)):
                 ready.append(key)
         return ready
 
@@ -828,6 +844,8 @@ class AutonomousLoop:
                   "intents_resolved": list(handler.intents_resolved),
                   "memory_changes": list(handler.memory_changes),
                   "memory_reads": len(handler.memory_reads)}
+        if outcome == "silent":
+            detail["silence_reason"] = handler.silence_reason
         self.store.close_workflow(workflow_id, "completed", outcome=outcome, detail=detail)
         self._settle_episode(chat_id, topic_id, episode_id, outcome=outcome)
 
@@ -1207,6 +1225,7 @@ class _ActionHandler:
             tuple[str, int | None, str | None, bool, str | None, int | None], str
         ] = {}
         self.outcome: str | None = None
+        self.silence_reason: str | None = None
 
     async def __call__(self, name: str, arguments: dict[str, Any], context: Any,
                        activation: Any, call: Any) -> tuple[dict[str, Any], str]:
@@ -1214,6 +1233,7 @@ class _ActionHandler:
             return self._send_message(arguments)
         if name == "finish_silently":
             self.outcome = "silent"
+            self.silence_reason = arguments.get("reason")
             return ({"status": "accepted", "outcome": "silent",
                      "executed": False}, "accepted")
         if name == "wait_for_event":

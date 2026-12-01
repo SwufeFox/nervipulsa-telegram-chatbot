@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
 import pytest
+from telegram import Bot
 from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.request import HTTPXRequest
 
 from app.telegram import (
+    PollingRequest,
     PythonTelegramBotTransport,
     SendStatus,
     TelegramClient,
@@ -84,7 +88,7 @@ def test_lifecycle_is_explicit_not_implicit() -> None:
     assert (bot.initialized, bot.shutdowns) == (1, 1)
 
 
-def test_get_updates_forwards_subscription_and_gives_ptb_a_longer_read_timeout() -> None:
+def test_get_updates_forwards_subscription() -> None:
     bot = StubBot()
     client = TelegramClient(PythonTelegramBotTransport(bot))
 
@@ -99,8 +103,50 @@ def test_get_updates_forwards_subscription_and_gives_ptb_a_longer_read_timeout()
     assert kwargs["allowed_updates"] == [
         "message", "edited_message", "message_reaction",
     ]
-    # PTB rejects a read timeout that does not exceed the poll window.
-    assert kwargs["read_timeout"] > kwargs["timeout"]
+    assert kwargs["timeout"] == 25
+
+
+def test_ptb_poll_pool_is_replaced_and_short_poll_has_time_to_read(monkeypatch) -> None:
+    polls = []
+    pools = []
+
+    def build_client(_request):
+        first_pool = not pools
+
+        async def get_updates(request):
+            polls.append(request.extensions["timeout"]["read"])
+            if first_pool and len(polls) > 1:
+                raise httpx.PoolTimeout("poll connection pool unavailable")
+            return httpx.Response(200, json={"ok": True, "result": []})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(get_updates))
+        pools.append(client)
+        return client
+
+    async def get_me(_request):
+        user = {"id": 123, "is_bot": True, "first_name": "Example", "username": "example_bot"}
+        return httpx.Response(200, json={"ok": True, "result": user})
+
+    monkeypatch.setattr(PollingRequest, "_build_client", build_client)
+
+    async def scenario():
+        general_request = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(get_me)})
+        bot = Bot("123456:offline", request=general_request,
+                  get_updates_request=PollingRequest())
+        client = TelegramClient(PythonTelegramBotTransport(bot))
+        await client.start()
+        try:
+            await client.get_updates(offset=17, timeout=25)
+            with pytest.raises(TransportError) as failure:
+                await client.get_updates(offset=17, timeout=0)
+            assert failure.value.category == "pool_timeout"
+            assert pools[0].is_closed
+            assert await client.get_updates(offset=17, timeout=0) == []
+        finally:
+            await client.close()
+
+    run(scenario())
+    assert polls == [35, 10, 10]
 
 
 def test_send_maps_topic_and_reply_into_ptb_arguments() -> None:

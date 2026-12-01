@@ -141,16 +141,29 @@ def status_snapshot(store: Any, *, now: float | None = None,
     ):
         delivered[int(row["chat_id"])] = int(row["n"])
 
-    pending_actions: dict[tuple[int, int | None], dict[str, Any]] = {}
+    sends: dict[tuple[int, int | None], dict[str, Any]] = {}
     for row in store._query(
-        "SELECT chat_id, topic_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM actions"
-        " WHERE status = 'pending' GROUP BY chat_id, topic_id"
+        "SELECT chat_id, topic_id, COUNT(*) FILTER (WHERE status = 'pending') AS pending,"
+        " COUNT(*) FILTER (WHERE status = 'sending') AS sending,"
+        " MIN(created_at) FILTER (WHERE status = 'pending') AS oldest FROM actions"
+        " WHERE status IN ('pending', 'sending') GROUP BY chat_id, topic_id"
     ):
-        pending_actions[(int(row["chat_id"]), row["topic_id"])] = {
-            "count": int(row["n"]),
+        sends[(int(row["chat_id"]), row["topic_id"])] = {
+            "pending": int(row["pending"]),
+            "sending": int(row["sending"]),
             "oldest_age": max(0.0, moment - float(row["oldest"]))
             if row["oldest"] is not None else None,
         }
+
+    waits: dict[tuple[int, int | None], dict[str, Any]] = {}
+    for row in store._query(
+        "SELECT chat_id, topic_id, purpose, kind, due_at, expires_at FROM agent_waits"
+        " WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)"
+        " ORDER BY due_at IS NULL, due_at, created_at", (moment,),
+    ):
+        key = (int(row["chat_id"]), row["topic_id"])
+        if key not in waits:
+            waits[key] = dict(row)
 
     # Every scope we have ever processed belongs in the report, including the
     # fully caught-up ones: "this chat is quiet" is the answer to "why is the
@@ -160,7 +173,7 @@ def status_snapshot(store: Any, *, now: float | None = None,
         (int(row["chat_id"]), row["topic_id"])
         for row in store._query("SELECT chat_id, topic_id FROM observation_cursors")
     }
-    known |= set(backlog) | set(running) | set(pending_actions)
+    known |= set(backlog) | set(running) | set(sends) | set(waits)
     known_chats = {chat_id for chat_id, _ in known}
     known.update((chat_id, None) for chat_id in delivered if chat_id not in known_chats)
 
@@ -175,8 +188,10 @@ def status_snapshot(store: Any, *, now: float | None = None,
             "oldest_age": backlog.get(key, {}).get("oldest_age"),
             "activations": activations.get(chat_id, 0),
             "delivered": delivered.get(chat_id, 0),
-            "pending_actions": pending_actions.get(key, {}).get("count", 0),
-            "oldest_action_age": pending_actions.get(key, {}).get("oldest_age"),
+            "pending_actions": sends.get(key, {}).get("pending", 0),
+            "sending_actions": sends.get(key, {}).get("sending", 0),
+            "oldest_action_age": sends.get(key, {}).get("oldest_age"),
+            "wait": waits.get(key),
             "running": running.get(key),
         }
         scopes.append(entry)
@@ -189,7 +204,9 @@ def status_snapshot(store: Any, *, now: float | None = None,
             "running": sum(1 for s in scopes if s["running"]),
             "activations": sum(activations.values()),
             "delivered": sum(delivered.values()),
-            "pending_actions": sum(row["count"] for row in pending_actions.values()),
+            "pending_actions": sum(entry["pending_actions"] for entry in scopes),
+            "sending_actions": sum(entry["sending_actions"] for entry in scopes),
+            "waiting": len(waits),
         },
     }
 

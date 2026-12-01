@@ -30,13 +30,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Awaitable, Mapping, Protocol
 
+from httpx import PoolTimeout, create_ssl_context
 from telegram import Bot, ReplyParameters
 from telegram.error import (
     BadRequest,
+    Conflict,
     NetworkError as TelegramNetworkError,
     TelegramError,
     TimedOut as TelegramTimedOut,
 )
+from telegram.request import HTTPXRequest
 
 # Bot tokens appear inside Bot API URLs as `/bot<id>:<secret>/`, and PTB also
 # quotes the raw token in a few messages ("The token `123:abc` was rejected").
@@ -109,7 +112,7 @@ class Transport(Protocol):
     ) -> dict[str, Any] | Awaitable[dict[str, Any]]: ...
 
 
-_ERROR_CATEGORIES = frozenset({"timeout", "network", "api_rejected", "unknown"})
+_ERROR_CATEGORIES = frozenset({"timeout", "network", "api_rejected", "pool_timeout", "conflict", "unknown"})
 
 
 def safe_error_category(category: str | None) -> str:
@@ -149,6 +152,30 @@ def _short(exc: BaseException) -> str:
     text = _TOKEN_IN_URL.sub("/bot<redacted>", text)
     text = _BARE_TOKEN.sub("<redacted-token>", text)
     return text[:300]
+
+
+class PollingRequest(HTTPXRequest):
+    """PTB's dedicated getUpdates client, used by one poll at a time."""
+
+    def __init__(self) -> None:
+        # Reopening the connection pool should not reload the CA certificates
+        # on the event loop. Use HTTPX's default verification settings once.
+        super().__init__(connection_pool_size=1, httpx_kwargs={"verify": create_ssl_context()})
+
+    async def do_request(self, *args: Any, **kwargs: Any) -> tuple[int, bytes]:
+        try:
+            return await super().do_request(*args, **kwargs)
+        except TelegramTimedOut as exc:
+            if isinstance(exc.__cause__, PoolTimeout):
+                # A sequential poll timing out on an occupied pool cannot
+                # make progress with the same client. Discard only that pool.
+                await self.shutdown()
+                await self.initialize()
+            raise
+
+
+def create_telegram_bot(token: str) -> Bot:
+    return Bot(token, get_updates_request=PollingRequest())
 
 
 class PythonTelegramBotTransport:
@@ -231,8 +258,13 @@ class PythonTelegramBotTransport:
             raise
         except TelegramError as exc:
             category = _telegram_error_category(exc)
+            if method == "getUpdates":
+                if isinstance(exc, TelegramTimedOut) and isinstance(exc.__cause__, PoolTimeout):
+                    category = "pool_timeout"
+                elif isinstance(exc, Conflict):
+                    category = "conflict"
             raise TransportError(
-                kind="indeterminate" if category in {"timeout", "network"} else "rejected",
+                kind="indeterminate" if category in {"timeout", "network", "pool_timeout"} else "rejected",
                 detail=_short(exc), category=category,
             ) from exc
 
@@ -243,10 +275,11 @@ class PythonTelegramBotTransport:
             updates = await self._bot.get_updates(
                 offset=payload.get("offset"),
                 limit=payload.get("limit"),
-                timeout=timeout or None,
+                timeout=timeout,
                 allowed_updates=payload.get("allowed_updates"),
-                # PTB insists the read timeout outlive the long-poll window.
-                read_timeout=float(timeout) + 10.0 if timeout else None,
+                # PTB adds the poll window to this margin. A non-blocking
+                # poll still needs time to receive the HTTP response.
+                read_timeout=10.0,
             )
             return {"ok": True, "result": [update.to_dict() for update in updates]}
 

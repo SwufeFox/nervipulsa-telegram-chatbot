@@ -172,6 +172,9 @@ def test_mention_can_finish_without_speaking(tmp_path):
             clock.advance(5)
             results = await bot.autonomous_step()
             assert results and results[0].outcome == "silent"
+            decision = store._query("SELECT detail_json FROM workflows WHERE workflow_id = ?",
+                                    (results[0].workflow_id,))[0]
+            assert json.loads(decision["detail_json"])["silence_reason"] == "already solved"
             assert transport.sends == [], "a mention must not force a message"
         finally:
             await bot.stop()

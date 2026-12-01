@@ -132,7 +132,7 @@ def test_live_debounce_fires_while_next_long_poll_is_blocked(tmp_path, monkeypat
                     return {"ok": True, "result": []}
                 return {"ok": True, "result": {"message_id": 9001}}
         monkeypatch.setattr(main, "Store", TrackedStore)
-        monkeypatch.setattr(main, "Bot", lambda token: object())
+        monkeypatch.setattr(main, "create_telegram_bot", lambda token: object())
         monkeypatch.setattr(main, "PythonTelegramBotTransport", Network)
         monkeypatch.setattr(main, "build_agent_factory", lambda *a, **k: lambda spec: Agent())
         config = AppConfig(telegram_token="fake", allowed_chat_ids=(fixtures.TEST_CHAT,),
