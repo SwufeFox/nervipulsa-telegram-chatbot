@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -15,9 +17,9 @@ from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
-from app import fixtures, logwatch, main
+from app import fixtures, logwatch, main, panel as panel_module
 from app.bot import GroupAgent
-from app.panel import _Panel
+from app.panel import _Panel, _PanelRuntime
 from app.store import StoredMessage
 from app.telegram import SendOutcome, SendStatus, TelegramClient, TransportError
 from conftest import run
@@ -104,9 +106,10 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
             raise AssertionError(f"{label!r} is not visible:\n{frame}")
 
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=Terminal()):
-            panel = _Panel(bot, config, stop)
+            close = Future()
+            panel = _Panel(_PanelRuntime(bot, stop), config)
             panel.app.after_render += capture
-            task = asyncio.create_task(panel.run())
+            task = asyncio.create_task(panel.run(close))
             try:
                 await visible("现在在做什么", "模拟发送", "30 条记录尚未处理完")
                 if columns == 112:
@@ -140,7 +143,9 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                 pipe.send_text("\x1b")
                 await visible("› Telegram 未确认送达", "Latest failure")
 
-                pipe.send_text("5\r")
+                pipe.send_text("5")
+                await visible("› 经验  第 2 版")
+                pipe.send_text("\r")
                 await visible("记忆 ID  staging-timezone", "消息 #27", "第 1 版   有效   Staging runs on UTC")
                 pipe.send_text("\x1b")
                 await visible("最近事件", "› 经验  第 2 版")
@@ -167,7 +172,7 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                 await task
                 assert stop.is_set()
             finally:
-                stop.set()
+                close.set_result(None)
                 await task
 
     run(asyncio.wait_for(scenario(), timeout=8))
@@ -191,39 +196,131 @@ def test_overview_distinguishes_receive_failure_from_a_saved_silence(config, sto
 
     async def scenario():
         bot = make_bot(config, store, transport)
+        with monkeypatch.context() as patch:
+            patch.setattr(bot.client, "get_updates", failed_poll)
+            offset, _ = await bot.poll_once(offset=42)
+        assert offset == 42
+
+        rendered = asyncio.Event()
+        close = Future()
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-            panel = _Panel(bot, config, asyncio.Event())
-            panel._refresh()
-            panel._select_scope((chat, topic))
-            with monkeypatch.context() as patch:
-                patch.setattr(bot.client, "get_updates", failed_poll)
-                offset, _ = await bot.poll_once(offset=42)
-            assert offset == 42
-            panel._before_render(panel.app)
-            status = "".join(text for _, text in panel._telegram_status())
-            overview = "\n".join(row.text for row in panel.rows)
-            assert "收取异常（连接池超时，连续 1 次）" in status
-            assert "Telegram 的新消息可能还没进来" in overview
-            assert "看过后决定不回复" in overview
-            assert "模型说明  群友已经回答。" in overview
+            panel = _Panel(_PanelRuntime(bot, asyncio.Event()), config)
+            panel.app.after_render += lambda _app: rendered.set()
+            task = asyncio.create_task(panel.run(close))
 
-            await bot.poll_once(offset=offset)
-            store.add_wait(wait_id="timer", chat_id=chat, topic_id=topic, kind="until",
-                           due_at=time.time() + 300, purpose="等部署窗口再检查")
-            panel._before_render(panel.app)
-            status = "".join(text for _, text in panel._telegram_status())
-            overview = "\n".join(row.text for row in panel.rows)
-            assert "Telegram 正在收取更新" in status and "上次成功" in status
-            assert "收取异常" not in overview
-            assert "等部署窗口再检查" in overview
+            async def visible(text):
+                while True:
+                    overview = "\n".join(row.text for row in panel.rows)
+                    if text in overview:
+                        return overview
+                    rendered.clear()
+                    await rendered.wait()
 
-            record_message(store, 2, topic, "New message")
-            store.open_workflow(chat_id=chat, topic_id=topic, first_sequence=2,
-                                last_sequence=2, workflow_id="processing-new-message")
-            panel._refresh()
-            assert any("模型正在处理本轮" in row.text for row in panel.rows)
+            try:
+                await visible("模型说明  群友已经回答。")
+                panel._select_scope((chat, topic))
+                overview = await visible("Telegram 的新消息可能还没进来")
+                status = "".join(text for _, text in panel._telegram_status())
+                assert "收取异常（连接池超时，连续 1 次）" in status
+                assert "看过后决定不回复" in overview
+                assert "模型说明  群友已经回答。" in overview
 
-    run(scenario())
+                await bot.poll_once(offset=offset)
+                store.add_wait(wait_id="timer", chat_id=chat, topic_id=topic, kind="until",
+                               due_at=time.time() + 300, purpose="等部署窗口再检查")
+                await panel._update_status()
+                pipe.send_text("r")
+                overview = await visible("等部署窗口再检查")
+                status = "".join(text for _, text in panel._telegram_status())
+                assert "Telegram 正在收取更新" in status and "上次成功" in status
+                assert "收取异常" not in overview
+
+                record_message(store, 2, topic, "New message")
+                store.open_workflow(chat_id=chat, topic_id=topic, first_sequence=2,
+                                    last_sequence=2, workflow_id="processing-new-message")
+                pipe.send_text("r")
+                await visible("模型正在处理本轮")
+            finally:
+                close.set_result(None)
+                await task
+
+    run(asyncio.wait_for(scenario(), timeout=6))
+
+
+def test_panel_can_navigate_while_bot_and_database_are_blocked(config, store, transport, monkeypatch):
+    record_message(store, 1, fixtures.TOPIC_A, "Fresh inbox record")
+    reading, release_read, bot_blocked, release_bot = (threading.Event() for _ in range(4))
+    confirming, inbox_loading, inbox_loaded = (threading.Event() for _ in range(3))
+    wrong_page = threading.Event()
+    snapshot = logwatch.status_snapshot
+
+    def delayed_snapshot(reader):
+        reading.set()
+        assert release_read.wait(5), "terminal did not release the slow query"
+        return snapshot(reader)
+
+    class Terminal(DummyOutput):
+        def get_size(self):
+            return Size(rows=24, columns=112)
+
+    class ObservedPanel(_Panel):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.app.after_render += self.capture
+
+        def capture(self, app):
+            screen = app.renderer.last_rendered_screen
+            if screen is None:
+                return
+            frame = "\n".join("".join(screen.data_buffer[y][x].char for x in range(112))
+                              for y in range(24))
+            if "查看会话" in frame and "停止 Bot？" in frame:
+                confirming.set()
+            if "收件  全部会话" in frame:
+                if "正在读取…" in frame:
+                    inbox_loading.set()
+                if "Fresh inbox record" in frame:
+                    inbox_loaded.set()
+                if "现在在做什么" in frame:
+                    wrong_page.set()
+
+    monkeypatch.setattr(panel_module, "_Panel", ObservedPanel)
+    monkeypatch.setattr(logwatch, "status_snapshot", delayed_snapshot)
+
+    def drive(pipe):
+        try:
+            assert bot_blocked.wait(4), "initial read did not start"
+            pipe.send_text("?q")
+            assert confirming.wait(2), "help or stop confirmation was blocked"
+            pipe.send_text("n2")
+            assert inbox_loading.wait(2), "page switch was blocked"
+            release_read.set()
+            assert inbox_loaded.wait(2), "inbox read did not complete while the bot was blocked"
+            assert not wrong_page.is_set(), "the stale overview replaced the inbox"
+            pipe.send_text("qy")
+        finally:
+            release_read.set()
+            release_bot.set()
+
+    async def scenario():
+        stop = asyncio.Event()
+        bot = make_bot(config, store, transport)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=Terminal()):
+            terminal = asyncio.create_task(panel_module.run_panel(bot, config, stop))
+            keys = asyncio.create_task(asyncio.to_thread(drive, pipe))
+            try:
+                assert await asyncio.to_thread(reading.wait, 4), "SQLite snapshot did not start"
+                bot_blocked.set()
+                assert release_bot.wait(5), "the terminal waited for the bot event loop"
+                await keys
+                await asyncio.wait_for(stop.wait(), 2)
+            finally:
+                stop.set()
+                release_read.set()
+                release_bot.set()
+                await asyncio.gather(terminal, keys, return_exceptions=True)
+
+    run(asyncio.wait_for(scenario(), timeout=12))
 
 
 def test_delivery_pause_leaves_new_claims_pending_and_resume_checks_freshness(config, store, transport):

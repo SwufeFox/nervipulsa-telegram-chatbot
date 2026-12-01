@@ -232,9 +232,8 @@ class AutonomousLoop:
             return "collecting"
         return "queued"
 
-    def action_is_throttled(self, action_id: str) -> bool:
-        """Whether the last delivery check held this action for rate limits."""
-        return action_id in self._throttled_actions
+    def throttled_action_ids(self) -> frozenset[str]:
+        return frozenset(self._throttled_actions)
 
     def _batches(self, now: float) -> list[tuple[int, int | None]]:
         """Scopes ready by a full batch, idle window, or maximum age."""

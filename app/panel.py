@@ -9,7 +9,9 @@ import sys
 import time
 from collections import deque
 from collections.abc import Mapping
+from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from sqlite3 import Row as DbRow
 from textwrap import wrap
@@ -35,6 +37,7 @@ from .memory import MAX_RECALL_RESULTS
 if TYPE_CHECKING:
     from .bot import GroupAgent
     from .config import AppConfig
+    from .store import Store
 
 log = logging.getLogger(__name__)
 _PAGE_TITLES = {
@@ -75,6 +78,7 @@ _MEMORY_TITLES = {"experience": "经验", "person": "人物", "interest": "兴�
 _TOPIC_WIDTH = 32
 _WIDE_TERMINAL = 92
 _REFRESH_SECONDS = 5.0
+_STATUS_SECONDS = 0.5
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _LOG_TOPIC = re.compile(r"\bchat_id=(-?\d+) topic_id=(None|-?\d+)\b")
 _STYLE = Style.from_dict({
@@ -96,6 +100,33 @@ class _Row(NamedTuple):
     text: str
     style: str = ""
     key: str | None = None
+
+
+class _View(NamedTuple):
+    page: str
+    scope: _Scope | None
+    send_filter: int
+    detail: str | None
+    width: int
+
+
+class _Snapshot(NamedTuple):
+    at: float
+    scopes: dict[_Scope, dict[str, Any]]
+    totals: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _LiveStatus:
+    paused: bool = False
+    last_poll_success: float | None = None
+    poll_error: str | None = None
+    poll_failures: int = 0
+    telegram_privacy_restricted: bool = False
+    chat_titles: dict[int, str] = field(default_factory=dict)
+    activation_limit: int | None = None
+    queue_status: dict[_Scope, str] = field(default_factory=dict)
+    throttled_actions: frozenset[str] = frozenset()
 
 
 def _fit(text: str, width: int) -> str:
@@ -126,6 +157,14 @@ def _wrap_line(text: str, width: int) -> Iterator[str]:
 
 def _text(value: str) -> str:
     return _CONTROL.sub(" ", logwatch.redact(value))
+
+
+def _topic_parts(scope: _Scope | None, titles: Mapping[int, str]) -> tuple[str, str]:
+    if scope is None:
+        return "全部会话", ""
+    chat_id, topic_id = scope
+    title = logwatch.summary(titles.get(chat_id), 80) or str(chat_id)
+    return _text(title), f" / #{topic_id}" if topic_id is not None else ""
 
 
 def _stamp(moment: float, pattern: str = "%m-%d %H:%M:%S") -> str:
@@ -215,11 +254,425 @@ class _ScrollPane(FormattedTextControl):
         return None
 
 
-class _Panel:
-    def __init__(self, bot: GroupAgent, config: AppConfig, stop: asyncio.Event) -> None:
-        self.bot = bot
+class _PanelViews:
+    def __init__(self, store: Store, config: AppConfig, view: _View,
+                 live: _LiveStatus, snapshot: _Snapshot) -> None:
+        self.store = store
         self.config = config
+        self.view = view
+        self.watching = view.scope
+        self.live = live
+        self.scopes = snapshot.scopes
+        self.totals = snapshot.totals
+
+    def _topic_name(self, scope: _Scope) -> str:
+        name, suffix = _topic_parts(scope, self.live.chat_titles)
+        return name + suffix
+
+    def _source(self, row: DbRow) -> str:
+        return "" if self.watching is not None else self._topic_name((row["chat_id"], row["topic_id"])) + "   "
+
+    def _scope_filter(self, prefix: str = "") -> tuple[str, tuple[int | None, ...]]:
+        if self.watching is None:
+            return "", ()
+        return f" AND {prefix}chat_id = ? AND {prefix}topic_id IS ?", self.watching
+
+    def _topic_activity(self, scope: _Scope, entry: dict[str, Any]) -> _Row:
+        if not self.config.allows_chat(scope[0]):
+            return _Row("当前配置未监听这个会话", "class:muted")
+        if running := entry["running"]:
+            return _Row(f"模型正在处理本轮，已用 {_duration(running['age'])}")
+        if pending := entry["pending"]:
+            limit = self.live.activation_limit
+            if limit is not None and entry["activations"] >= limit:
+                return _Row(f"群内模型处理次数已达每小时上限，{pending} 条待处理", "class:warn")
+            status = self.live.queue_status.get(scope, "queued")
+            label = {
+                "collecting": "等这段对话告一段落", "retry": "等待重试处理",
+                "queued": "排队等待模型处理",
+            }[status]
+            return _Row(f"{label}，{pending} 条待处理")
+        if wait := entry["wait"]:
+            return _Row(_wait_status(wait))
+        if entry["pending_actions"] or entry["sending_actions"]:
+            return _Row("本轮处理已结束，回复正在走发送流程")
+        idle = "没有已接收内容待处理" if self.live.poll_error else "等待新消息"
+        return _Row(idle, "class:muted")
+
+    def _silence_reason(self, decision: DbRow, detail: dict[str, Any]) -> str:
+        if "silence_reason" in detail:
+            return logwatch.summary(detail["silence_reason"], 160)
+        # Older workflows already journalled the arguments. If more than one
+        # finish call was proposed, the old record can't identify the reason.
+        calls = self.store._query(
+            "SELECT json_extract(c.arguments_json, '$.reason') AS reason"
+            " FROM json_each(?, '$.activations') a"
+            " JOIN autonomous_responses r ON r.activation_id = json_extract(a.value, '$.activation_id')"
+            " JOIN autonomous_calls c USING(activation_id)"
+            " WHERE r.chat_id = ? AND r.topic_id IS ? AND c.name = 'finish_silently' LIMIT 2",
+            (decision["detail_json"], decision["chat_id"], decision["topic_id"]),
+        )
+        return logwatch.summary(calls[0]["reason"], 160) if len(calls) == 1 else ""
+
+    def _recent_decision(self) -> list[_Row]:
+        where, scope = self._scope_filter()
+        rows = self.store._query(
+            "SELECT workflow_id, chat_id, topic_id, updated_at, state, outcome, detail_json"
+            " FROM workflows WHERE state != 'running'" + where
+            + " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            scope,
+        )
+        if not rows:
+            return []
+        decision = rows[0]
+        outcome = decision["outcome"]
+        label = _DECISIONS.get(outcome, "本轮处理已结束")
+        explanation = ""
+        if outcome == "silent":
+            if self.store._query(
+                "SELECT 1 FROM actions WHERE chat_id = ? AND topic_id IS ? AND workflow_id = ? LIMIT 1",
+                (decision["chat_id"], decision["topic_id"], decision["workflow_id"]),
+            ):
+                label = "已拟好回复并结束本轮"
+            else:
+                reason = self._silence_reason(decision, json.loads(decision["detail_json"]))
+                explanation = f"模型说明  {reason}" if reason else "本轮未记录具体理由。"
+        elif outcome == "model_activation_failed":
+            detail = json.loads(decision["detail_json"])
+            activation = detail.get("detail") or {}
+            error = activation.get("error_kind") if isinstance(activation, dict) else None
+            if detail.get("activation_status") == "paused" or error in (
+                    "response_unknown", "commit_interrupted", "response_commit_failed"):
+                explanation = "这个会话的模型运行已暂停，待处理记录仍在。"
+            elif detail.get("activation_status") == "timeout":
+                explanation = "等待模型超时。"
+        style = "class:warn" if decision["state"] == "failed" or outcome == "undecided" else ""
+        rows = [_Row("最近一次处理", "class:accent"),
+                _Row(f"{_stamp(decision['updated_at'])}   {self._source(decision)}{label}", style)]
+        if explanation:
+            rows.append(_Row(explanation, "class:muted"))
+        return rows
+
+    def _overview(self) -> list[_Row]:
+        stats = self.live
+        rows = [_Row("现在在做什么", "class:accent")]
+        if stats.poll_error:
+            rows.append(_Row("收取异常期间，Telegram 的新消息可能还没进来。", "class:warn"))
+            if stats.poll_error == "conflict":
+                rows.append(_Row("检查同一个 Bot 是否还在别处运行，或是否配置了 Webhook。"))
+        if stats.telegram_privacy_restricted and (self.watching is None or self.watching[0] < 0):
+            rows.append(_Row("Telegram 群组隐私模式已开启，普通群消息可能收不到。", "class:warn"))
+
+        if self.watching is None:
+            counts = self.totals
+            current = []
+            if counts["running"]:
+                current.append(f"模型正在处理 {counts['running']} 个会话")
+            if counts["pending"]:
+                current.append(f"{counts['pending']} 条记录尚未处理完")
+            if counts["waiting"]:
+                current.append(f"{counts['waiting']} 个会话在等后续事件")
+            if not current:
+                current.append("暂无已接收内容待处理" if stats.poll_error else "暂无待处理内容，等待新消息")
+            rows.append(_Row("   ".join(current)))
+        else:
+            counts = self.scopes[self.watching]
+            rows.append(self._topic_activity(self.watching, counts))
+            if counts["wait"] and not counts["running"] and not counts["pending"]:
+                rows.append(_Row(logwatch.summary(counts["wait"]["purpose"], 120), "class:muted"))
+
+        if counts["sending_actions"]:
+            rows.append(_Row(f"正在发送 {counts['sending_actions']} 条回复"))
+        if counts["pending_actions"]:
+            cause = "发送已暂停，按 p 恢复" if stats.paused else "等待投递检查，可到发送页查看"
+            rows.append(_Row(f"有 {counts['pending_actions']} 条待发回复，{cause}"))
+
+        if decision := self._recent_decision():
+            rows.extend([_Row(""), *decision])
+        actions = self.store.recent_actions(scope=self.watching, limit=1)
+        if actions:
+            action = actions[0]
+            rows.extend([_Row(""), _Row("最近一条回复", "class:accent"),
+                         _Row(f"{_stamp(action['updated_at'])}   {self._source(action)}{self._send_status(action)}")])
+            if error := _DELIVERY_ERRORS.get(action["error"]):
+                rows.append(_Row(error, "class:muted"))
+        if self.watching is None and self.scopes:
+            rows.extend([_Row(""), _Row("各会话近况", "class:accent")])
+            for scope, entry in self.scopes.items():
+                activity = self._topic_activity(scope, entry)
+                rows.append(_Row(f"{self._topic_name(scope)}   {activity.text}", activity.style))
+        return rows
+
+    def _outbox(self) -> list[_Row]:
+        _, statuses = _SEND_FILTERS[self.view.send_filter]
+        actions = self.store.recent_actions(scope=self.watching, statuses=statuses)
+        rows = []
+        for action in actions:
+            when = _stamp(action["updated_at"], "%H:%M:%S")
+            style = "class:warn" if action["status"] in ("failed", "unknown") else ""
+            preview = logwatch.summary(action["text"], 64)
+            rows.append(_Row(f"{self._send_status(action)}   {when}   {self._source(action)}{preview}",
+                             style, action["action_id"]))
+        return rows or [_Row("此筛选下没有发送记录。", "class:muted")]
+
+    def _send_status(self, action: DbRow) -> str:
+        status = action["status"]
+        if status == "pending":
+            if self.live.paused:
+                return "待发（发送已暂停）"
+            if action["action_id"] in self.live.throttled_actions:
+                return "待发（受发送频率限制）"
+        if status == "sent" and action["telegram_message_id"] is not None and action["telegram_message_id"] < 0:
+            return "已模拟发送"
+        return {"pending": "待发", "sending": "发送中", "sent": "已发送",
+                "failed": "发送失败", "unknown": "Telegram 未确认送达", "cancelled": "已取消"}[status]
+
+    def _send_detail(self, key: str) -> list[_Row]:
+        action = self.store.get_action(key)
+        if action is None:
+            return [_Row("此发送记录已不可用。", "class:muted")]
+        scope = action["chat_id"], action["topic_id"]
+        if self.watching is not None and scope != self.watching:
+            return [_Row("此发送记录不属于当前会话。", "class:muted")]
+        updated = _stamp(action["updated_at"], "%Y-%m-%d %H:%M:%S")
+        rows = [
+            _Row(f"{self._send_status(action)}   {updated}   尝试 {action['attempts']} 次", "class:accent"),
+            _Row(f"发送记录 {key}   会话 {scope[0]}" + (f"   话题 #{scope[1]}" if scope[1] is not None else "")),
+        ]
+        for label, field in (("处理记录", "workflow_id"), ("回复的消息", "reply_to"),
+                             ("Telegram 消息 ID", "telegram_message_id"), ("关联待办", "intent_id")):
+            if action[field] is not None:
+                rows.append(_Row(f"{label} {action[field]}"))
+        if action["memory_id"] is not None:
+            rows.append(_Row(f"关联记忆 {action['memory_id']}，第 {action['memory_revision']} 版"))
+        if action["status"] == "unknown":
+            rows.append(_Row("消息可能已送达，Bot 不会自动重发。", "class:warn"))
+        if action["error"]:
+            error = _DELIVERY_ERRORS.get(action["error"], action["error"])
+            rows.extend([_Row(""), _Row("发送详情", "class:warn"), _Row(error)])
+        rows.extend([_Row(""), _Row("消息内容", "class:accent"), _Row(action["text"])])
+        return rows
+
+    def _inbox(self) -> list[_Row]:
+        where, scope = self._scope_filter("o.")
+        store = self.store
+        pending = store._query(
+            "SELECT o.* FROM observation_events o LEFT JOIN observation_cursors c"
+            " ON c.chat_id = o.chat_id AND c.topic_id IS o.topic_id"
+            " WHERE o.sequence > COALESCE(c.last_processed, 0)" + where + " ORDER BY o.sequence LIMIT 24",
+            scope,
+        )
+        rows = [_Row("尚未处理完的记录", "class:accent")]
+        for event in pending:
+            payload = json.loads(event["payload_json"])
+            kind = _EVENT_TITLES.get(event["kind"], "事件")
+            media_hint = (payload.get("media") or {}).get("hint")
+            preview = logwatch.summary(payload.get("text") or payload.get("purpose") or media_hint, 72)
+            who = payload.get("sender_label") or ""
+            rows.append(_Row(f"{_stamp(event['received_at'], '%H:%M:%S')}   "
+                             f"{self._source(event)}{kind}  {who}  {preview}"))
+        if not pending:
+            rows.append(_Row("这里没有待处理内容。", "class:muted"))
+        rows.extend([_Row(""), _Row("最近收存的消息", "class:accent")])
+        where, scope = self._scope_filter()
+        messages = store._query(
+            "SELECT chat_id, topic_id, created_at, sender_label, is_bot, text FROM messages"
+            " WHERE 1" + where + " ORDER BY created_at DESC, message_id DESC LIMIT 15", scope,
+        )
+        for message in messages:
+            sender = "Bot" if message["is_bot"] else message["sender_label"]
+            rows.append(_Row(f"{_stamp(message['created_at'], '%H:%M:%S')}   {self._source(message)}{sender}  "
+                             f"{logwatch.summary(message['text'], 72)}"))
+        if not messages:
+            rows.append(_Row("这里还没有消息。", "class:muted"))
+        return rows
+
+    def _work(self) -> list[_Row]:
+        store = self.store
+        where, scope = self._scope_filter()
+        waits = store._query(
+            "SELECT chat_id, topic_id, due_at, expires_at, purpose, intent_id, memory_id FROM agent_waits"
+            " WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)" + where
+            + " ORDER BY due_at IS NULL, due_at, created_at LIMIT 24",
+            (time.time(), *scope),
+        )
+        rows = [_Row("Bot 在等什么", "class:accent")]
+        for wait in waits:
+            rows.append(_Row(f"{self._source(wait)}{_wait_status(wait)}   {logwatch.summary(wait['purpose'], 96)}"))
+            links = [f"{label} {wait[key]}" for label, key in (("待办", "intent_id"), ("记忆", "memory_id"))
+                     if wait[key] is not None]
+            if links:
+                rows.append(_Row("   " + "   ".join(links), "class:muted"))
+        if not waits:
+            rows.append(_Row("没有设置等待。", "class:muted"))
+        rows.extend([_Row(""), _Row("还没完成的事项", "class:accent")])
+        intents = store._query(
+            "SELECT chat_id, topic_id, goal, anchor_message_id, owner_id, expires_at,"
+            " (SELECT COUNT(*) FROM agent_waits w WHERE w.intent_id = i.intent_id AND w.status = 'active') AS waits"
+            " FROM agent_intents i WHERE status = 'open'" + where + " ORDER BY created_at, intent_id LIMIT 24", scope,
+        )
+        for intent in intents:
+            anchor = f"（来自消息 #{intent['anchor_message_id']}）" if intent["anchor_message_id"] is not None else ""
+            rows.append(_Row(f"{self._source(intent)}{logwatch.summary(intent['goal'], 100)}{anchor}"))
+            details = []
+            if intent["owner_id"] is not None:
+                details.append(f"关联用户 {intent['owner_id']}")
+            if intent["expires_at"] is not None:
+                details.append(f"截至 {_stamp(intent['expires_at'], '%m-%d %H:%M')}")
+            if intent["waits"]:
+                details.append(f"等待 {intent['waits']} 项后续事件")
+            if details:
+                rows.append(_Row("   " + "   ".join(details), "class:muted"))
+        if not intents:
+            rows.append(_Row("没有未完成的事项。", "class:muted"))
+        return rows
+
+    def _memory_rows(self) -> list[_Row]:
+        scope = self.watching
+        if scope is None:
+            return [_Row("选一个会话查看记忆和来源。按 / 查找会话。", "class:muted")]
+        store = self.store
+        rows = [_Row("当前记忆", "class:accent")]
+        for memory in store.recall_memories(*scope, limit=MAX_RECALL_RESULTS):
+            label = f"{_MEMORY_TITLES[memory['kind']]}  第 {memory['revision']} 版"
+            if memory["needs_review"]:
+                label += "  待复核"
+            preview = logwatch.summary(memory["summary"], 76)
+            rows.append(_Row(f"{label}   {preview}", "class:warn" if memory["needs_review"] else "",
+                             memory["memory_id"]))
+        if len(rows) == 1:
+            rows.append(_Row("这里还没有记忆。", "class:muted"))
+        rows.extend([_Row(""), _Row("最近事件", "class:accent")])
+        through = store._query(
+            "SELECT COALESCE(MAX(sequence), 0) FROM observation_events WHERE chat_id = ? AND topic_id IS ?", scope,
+        )[0][0]
+        for event in store.read_history(*scope, observed_through=through, limit=10):
+            kind = _EVENT_TITLES.get(event["type"], "事件")
+            payload = event["payload"]
+            preview = logwatch.summary(payload.get("text") or payload.get("reply_text"), 90)
+            rows.append(_Row(f"{_stamp(event['received_at'], '%H:%M:%S')}   {kind}   {preview}"))
+        return rows
+
+    def _memory_detail(self, key: str) -> list[_Row]:
+        if self.watching is None:
+            return [_Row("选一个会话查看记忆。", "class:muted")]
+        store = self.store
+        chat_id, topic_id = self.watching
+        memory = store.get_memory(key, chat_id=chat_id, topic_id=topic_id, include_inactive=True)
+        if memory is None:
+            return [_Row("这条记忆已不可用。", "class:muted")]
+        status = {"active": "有效", "forgotten": "已忘记", "expired": "已过期"}
+        rows = [_Row(f"{_MEMORY_TITLES[memory['kind']]}   第 {memory['revision']} 版   "
+                     f"{status.get(memory['status'], '已停用')}", "class:accent"),
+                _Row(memory["summary"]), _Row(f"记忆 ID  {key}")]
+        certainty = "来自观察" if memory["certainty"] == "observed" else "由模型推断"
+        context = [certainty]
+        if memory["person_ids"]:
+            context.append("关联用户 " + "、".join(map(str, memory["person_ids"])))
+        if memory["tags"]:
+            context.append("标签 " + "、".join(memory["tags"]))
+        if memory["expires_at"] is not None:
+            context.append(f"有效至 {_stamp(memory['expires_at'], '%m-%d %H:%M')}")
+        rows.append(_Row("   ".join(context), "class:muted"))
+        if memory["needs_review"]:
+            rows.append(_Row("来源有变化，这条记忆需要复核。", "class:warn"))
+        rows.extend([_Row(""), _Row("来源摘录", "class:accent")])
+        for source in memory["sources"]:
+            label = f"记录 #{source['sequence']}"
+            if source["message_id"] is not None:
+                label += f"，消息 #{source['message_id']}"
+            if source["sender_id"] is not None:
+                label += f"，发送者 {source['sender_id']}"
+            excerpt = "（截取）" if source["truncated"] else ""
+            rows.append(_Row(f"{label}   {logwatch.summary(source['text'], 240)}{excerpt}"))
+        rows.extend([_Row(""), _Row("修订历史", "class:accent")])
+        for revision in store.memory_history(key, chat_id=chat_id, topic_id=topic_id)[-5:]:
+            rows.append(_Row(f"第 {revision['revision']} 版   {status.get(revision['status'], '已停用')}   "
+                             f"{logwatch.summary(revision['summary'], 100)}"))
+        return rows
+
+    def rows(self) -> list[_Row]:
+        page = self.view.page
+        if key := self.view.detail:
+            detail = self._send_detail(key) if page == "Outbox" else self._memory_detail(key)
+            return [_Row(part, row.style) for row in detail for line in row.text.split("\n")
+                    for part in _wrap_line(_text(line), self.view.width)]
+        if page == "Overview":
+            return self._overview()
+        if page == "Outbox":
+            return self._outbox()
+        if page == "Memory":
+            return self._memory_rows()
+        if page == "Inbox":
+            return self._inbox()
+        return self._work()
+
+
+def _read_view(store: Store, config: AppConfig, view: _View, live: _LiveStatus,
+               snapshot: _Snapshot | None) -> tuple[_Snapshot, list[_Row] | None]:
+    if snapshot is None:
+        data = logwatch.status_snapshot(store)
+        scopes = {(row["chat_id"], row["topic_id"]): row for row in data["scopes"]}
+        snapshot = _Snapshot(data["at"], scopes, data["totals"])
+    if view.page in {"Logs", "Help"} or (view.scope is not None and view.scope not in snapshot.scopes):
+        return snapshot, None
+    return snapshot, _PanelViews(store, config, view, live, snapshot).rows()
+
+
+class _PanelRuntime:
+    """Send commands to the bot loop and return snapshots of its live state."""
+
+    def __init__(self, bot: GroupAgent, stop: asyncio.Event) -> None:
+        self.bot = bot
+        self.loop = asyncio.get_running_loop()
         self.stop = stop
+
+    async def _status(self, pending: dict[_Scope, int], *, toggle: bool) -> _LiveStatus:
+        bot = self.bot
+        stats = bot.stats
+        if toggle and not self.stop.is_set():
+            (bot.resume if stats.paused else bot.pause)()
+        loop = bot.autonomy
+        return _LiveStatus(
+            paused=stats.paused, last_poll_success=stats.last_poll_success,
+            poll_error=stats.poll_error, poll_failures=stats.poll_failures,
+            telegram_privacy_restricted=stats.telegram_privacy_restricted,
+            chat_titles=dict(bot.chat_titles),
+            activation_limit=loop.max_activations_per_hour if loop else None,
+            queue_status={scope: loop.queue_status(*scope, count) for scope, count in pending.items()}
+            if loop else {},
+            throttled_actions=loop.throttled_action_ids() if loop else frozenset(),
+        )
+
+    async def status(self, pending: dict[_Scope, int], *, toggle: bool = False) -> _LiveStatus:
+        future = asyncio.run_coroutine_threadsafe(self._status(pending, toggle=toggle), self.loop)
+        return await asyncio.wrap_future(future)
+
+    async def read(self, config: AppConfig, view: _View, live: _LiveStatus,
+                   snapshot: _Snapshot | None) -> tuple[_Snapshot, list[_Row] | None]:
+        store = self.bot.store
+        if str(store.path) == ":memory:":
+            # A private in-memory database is only accessible on its owner loop.
+            async def read_memory():
+                return _read_view(store, config, view, live, snapshot)
+
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(read_memory(), self.loop))
+
+        def read_file():
+            with store.read_snapshot() as reader:
+                return _read_view(reader, config, view, live, snapshot)
+
+        return await asyncio.to_thread(read_file)
+
+    def request_stop(self) -> None:
+        self.loop.call_soon_threadsafe(self.stop.set)
+
+
+class _Panel:
+    def __init__(self, runtime: _PanelRuntime, config: AppConfig) -> None:
+        self.runtime = runtime
+        self.config = config
+        self.live = _LiveStatus()
         self.watching: _Scope | None = None
         self.logs = _LogBuffer()
         self.page = "Overview"
@@ -228,15 +681,18 @@ class _Panel:
         self.detail_key: str | None = None
         self.scopes: dict[_Scope, dict[str, Any]] = {}
         self.topic_keys: list[_Scope | None] = [None]
-        self.totals: dict[str, int] = {}
+        self.snapshot: _Snapshot | None = None
         self.rows: list[_Row] = []
         self.topic_row = 0
         self.content_row = 0
         self.follow_logs = True
         self.confirm_stop = False
         self.last_refresh = float("-inf")
-        self.last_poll_error: str | None = None
-        self.updated_at: float | None = None
+        self._view_changed = asyncio.Event()
+        self._refresh_topics = True
+        self._manual_refresh = False
+        self._keep: str | None = None
+        self._send_toggle: asyncio.Task[None] | None = None
         self.refresh_error = ""
         self.notice = ""
         self.notice_until = 0.0
@@ -308,7 +764,7 @@ class _Panel:
         return style, text, click
 
     def _header(self) -> list[_Line]:
-        paused = self.bot.stats.paused
+        paused = self.live.paused
         identity = self.config.bot_name or "Nervipulsa"
         if self.config.bot_username:
             identity += f" @{self.config.bot_username}"
@@ -319,7 +775,7 @@ class _Panel:
         ]
 
     def _telegram_status(self) -> list[_Line]:
-        stats = self.bot.stats
+        stats = self.live
         last = stats.last_poll_success
         if stats.poll_error:
             reason = _POLL_ERRORS.get(stats.poll_error, "收取更新出错")
@@ -342,15 +798,8 @@ class _Panel:
                              style="class:selected" if page == self.page else "class:tab")
                 for index, (page, title) in enumerate(_PAGE_TITLES.items(), 1)]
 
-    def _topic_parts(self, scope: _Scope | None) -> tuple[str, str]:
-        if scope is None:
-            return "全部会话", ""
-        chat_id, topic_id = scope
-        title = logwatch.summary(self.bot.chat_titles.get(chat_id), 80) or str(chat_id)
-        return _text(title), f" / #{topic_id}" if topic_id is not None else ""
-
     def _topic_name(self, scope: _Scope | None) -> str:
-        name, suffix = self._topic_parts(scope)
+        name, suffix = _topic_parts(scope, self.live.chat_titles)
         return name + suffix
 
     def _topic_heading(self) -> StyleAndTextTuples:
@@ -363,7 +812,7 @@ class _Panel:
         width = _TOPIC_WIDTH if self.columns >= _WIDE_TERMINAL else self.columns
         fragments: StyleAndTextTuples = []
         for index, scope in enumerate(self.topic_keys):
-            name, suffix = self._topic_parts(scope)
+            name, suffix = _topic_parts(scope, self.live.chat_titles)
             pending = self.scopes[scope]["pending"] if scope is not None else 0
             if pending:
                 suffix += f"   {pending} 条待处理"
@@ -394,9 +843,9 @@ class _Panel:
             return [("class:warn", " " + self.refresh_error)]
         if time.monotonic() < self.notice_until:
             return [("class:accent", " " + self.notice)]
-        if self.updated_at is None:
+        if self.snapshot is None:
             return []
-        return [("class:muted", f" 界面更新于 {_stamp(self.updated_at, '%H:%M:%S')}")]
+        return [("class:muted", f" 界面更新于 {_stamp(self.snapshot.at, '%H:%M:%S')}")]
 
     def _footer(self) -> StyleAndTextTuples:
         if self.confirm_stop:
@@ -407,7 +856,7 @@ class _Panel:
             return [("", " ↑↓ 选择   Enter 应用   "), self._button("Esc 返回", self._leave_topics)]
         if self.detail_key is not None:
             return [self._button(" Esc 返回 ", self._close_detail), ("", " ↑↓ 滚动")]
-        pause = "恢复发送" if self.bot.stats.paused else "暂停发送"
+        pause = "恢复发送" if self.live.paused else "暂停发送"
         primary = [self._button(" / 查找会话 ", partial(self._show_topics, search=True)),
                    self._button(f" p {pause} ", self._toggle_sends),
                    self._button(" ? 帮助 ", self._toggle_help)]
@@ -421,6 +870,8 @@ class _Panel:
         return primary
 
     def _content_text(self) -> StyleAndTextTuples:
+        if not self.rows:
+            return [("class:muted", " 正在读取…")]
         fragments: StyleAndTextTuples = []
         cursor = self._content_cursor().y
         for index, row in enumerate(self.rows):
@@ -443,351 +894,10 @@ class _Panel:
     def _content_width(self) -> int:
         return self.columns - (_TOPIC_WIDTH + 1 if self.columns >= _WIDE_TERMINAL else 0)
 
-    def _source(self, row: DbRow) -> str:
-        return "" if self.watching is not None else self._topic_name((row["chat_id"], row["topic_id"])) + "   "
-
-    def _scope_filter(self, prefix: str = "") -> tuple[str, tuple[int | None, ...]]:
-        if self.watching is None:
-            return "", ()
-        return f" AND {prefix}chat_id = ? AND {prefix}topic_id IS ?", self.watching
-
-    def _topic_activity(self, scope: _Scope, entry: dict[str, Any]) -> _Row:
-        if not self.config.allows_chat(scope[0]):
-            return _Row("当前配置未监听这个会话", "class:muted")
-        if running := entry["running"]:
-            return _Row(f"模型正在处理本轮，已用 {_duration(running['age'])}")
-        if pending := entry["pending"]:
-            loop = self.bot.autonomy
-            limit = loop.max_activations_per_hour if loop else None
-            if limit is not None and entry["activations"] >= limit:
-                return _Row(f"群内模型处理次数已达每小时上限，{pending} 条待处理", "class:warn")
-            status = loop.queue_status(*scope, pending) if loop else "queued"
-            label = {
-                "collecting": "等这段对话告一段落", "retry": "等待重试处理",
-                "queued": "排队等待模型处理",
-            }[status]
-            return _Row(f"{label}，{pending} 条待处理")
-        if wait := entry["wait"]:
-            return _Row(_wait_status(wait))
-        if entry["pending_actions"] or entry["sending_actions"]:
-            return _Row("本轮处理已结束，回复正在走发送流程")
-        idle = "没有已接收内容待处理" if self.bot.stats.poll_error else "等待新消息"
-        return _Row(idle, "class:muted")
-
-    def _silence_reason(self, decision: DbRow, detail: dict[str, Any]) -> str:
-        if "silence_reason" in detail:
-            return logwatch.summary(detail["silence_reason"], 160)
-        # Older workflows already journalled the arguments. If more than one
-        # finish call was proposed, the old record can't identify the reason.
-        calls = self.bot.store._query(
-            "SELECT json_extract(c.arguments_json, '$.reason') AS reason"
-            " FROM json_each(?, '$.activations') a"
-            " JOIN autonomous_responses r ON r.activation_id = json_extract(a.value, '$.activation_id')"
-            " JOIN autonomous_calls c USING(activation_id)"
-            " WHERE r.chat_id = ? AND r.topic_id IS ? AND c.name = 'finish_silently' LIMIT 2",
-            (decision["detail_json"], decision["chat_id"], decision["topic_id"]),
-        )
-        return logwatch.summary(calls[0]["reason"], 160) if len(calls) == 1 else ""
-
-    def _recent_decision(self) -> list[_Row]:
-        where, scope = self._scope_filter()
-        rows = self.bot.store._query(
-            "SELECT workflow_id, chat_id, topic_id, updated_at, state, outcome, detail_json"
-            " FROM workflows WHERE state != 'running'" + where
-            + " ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-            scope,
-        )
-        if not rows:
-            return []
-        decision = rows[0]
-        outcome = decision["outcome"]
-        label = _DECISIONS.get(outcome, "本轮处理已结束")
-        explanation = ""
-        if outcome == "silent":
-            if self.bot.store._query(
-                "SELECT 1 FROM actions WHERE chat_id = ? AND topic_id IS ? AND workflow_id = ? LIMIT 1",
-                (decision["chat_id"], decision["topic_id"], decision["workflow_id"]),
-            ):
-                label = "已拟好回复并结束本轮"
-            else:
-                reason = self._silence_reason(decision, json.loads(decision["detail_json"]))
-                explanation = f"模型说明  {reason}" if reason else "本轮未记录具体理由。"
-        elif outcome == "model_activation_failed":
-            detail = json.loads(decision["detail_json"])
-            activation = detail.get("detail") or {}
-            error = activation.get("error_kind") if isinstance(activation, dict) else None
-            if detail.get("activation_status") == "paused" or error in (
-                    "response_unknown", "commit_interrupted", "response_commit_failed"):
-                explanation = "这个会话的模型运行已暂停，待处理记录仍在。"
-            elif detail.get("activation_status") == "timeout":
-                explanation = "等待模型超时。"
-        style = "class:warn" if decision["state"] == "failed" or outcome == "undecided" else ""
-        rows = [_Row("最近一次处理", "class:accent"),
-                _Row(f"{_stamp(decision['updated_at'])}   {self._source(decision)}{label}", style)]
-        if explanation:
-            rows.append(_Row(explanation, "class:muted"))
-        return rows
-
-    def _overview(self) -> list[_Row]:
-        if self.updated_at is None:
-            return [_Row("正在读取处理记录…", "class:muted")]
-        stats = self.bot.stats
-        rows = [_Row("现在在做什么", "class:accent")]
-        if stats.poll_error:
-            rows.append(_Row("收取异常期间，Telegram 的新消息可能还没进来。", "class:warn"))
-            if stats.poll_error == "conflict":
-                rows.append(_Row("检查同一个 Bot 是否还在别处运行，或是否配置了 Webhook。"))
-        if stats.telegram_privacy_restricted and (self.watching is None or self.watching[0] < 0):
-            rows.append(_Row("Telegram 群组隐私模式已开启，普通群消息可能收不到。", "class:warn"))
-
-        if self.watching is None:
-            counts = self.totals
-            current = []
-            if counts["running"]:
-                current.append(f"模型正在处理 {counts['running']} 个会话")
-            if counts["pending"]:
-                current.append(f"{counts['pending']} 条记录尚未处理完")
-            if counts["waiting"]:
-                current.append(f"{counts['waiting']} 个会话在等后续事件")
-            if not current:
-                current.append("暂无已接收内容待处理" if stats.poll_error else "暂无待处理内容，等待新消息")
-            rows.append(_Row("   ".join(current)))
-        else:
-            counts = self.scopes[self.watching]
-            rows.append(self._topic_activity(self.watching, counts))
-            if counts["wait"] and not counts["running"] and not counts["pending"]:
-                rows.append(_Row(logwatch.summary(counts["wait"]["purpose"], 120), "class:muted"))
-
-        if counts["sending_actions"]:
-            rows.append(_Row(f"正在发送 {counts['sending_actions']} 条回复"))
-        if counts["pending_actions"]:
-            cause = "发送已暂停，按 p 恢复" if stats.paused else "等待投递检查，可到发送页查看"
-            rows.append(_Row(f"有 {counts['pending_actions']} 条待发回复，{cause}"))
-
-        if decision := self._recent_decision():
-            rows.extend([_Row(""), *decision])
-        actions = self.bot.store.recent_actions(scope=self.watching, limit=1)
-        if actions:
-            action = actions[0]
-            rows.extend([_Row(""), _Row("最近一条回复", "class:accent"),
-                         _Row(f"{_stamp(action['updated_at'])}   {self._source(action)}{self._send_status(action)}")])
-            if error := _DELIVERY_ERRORS.get(action["error"]):
-                rows.append(_Row(error, "class:muted"))
-        if self.watching is None and self.scopes:
-            rows.extend([_Row(""), _Row("各会话近况", "class:accent")])
-            for scope, entry in self.scopes.items():
-                activity = self._topic_activity(scope, entry)
-                rows.append(_Row(f"{self._topic_name(scope)}   {activity.text}", activity.style))
-        return rows
-
-    def _outbox(self) -> list[_Row]:
-        _, statuses = _SEND_FILTERS[self.send_filter]
-        actions = self.bot.store.recent_actions(scope=self.watching, statuses=statuses)
-        rows = []
-        for action in actions:
-            when = _stamp(action["updated_at"], "%H:%M:%S")
-            style = "class:warn" if action["status"] in ("failed", "unknown") else ""
-            preview = logwatch.summary(action["text"], 64)
-            rows.append(_Row(f"{self._send_status(action)}   {when}   {self._source(action)}{preview}",
-                             style, action["action_id"]))
-        return rows or [_Row("此筛选下没有发送记录。", "class:muted")]
-
-    def _send_status(self, action: DbRow) -> str:
-        status = action["status"]
-        if status == "pending":
-            if self.bot.stats.paused:
-                return "待发（发送已暂停）"
-            if self.bot.autonomy and self.bot.autonomy.action_is_throttled(action["action_id"]):
-                return "待发（受发送频率限制）"
-        if status == "sent" and action["telegram_message_id"] is not None and action["telegram_message_id"] < 0:
-            return "已模拟发送"
-        return {"pending": "待发", "sending": "发送中", "sent": "已发送",
-                "failed": "发送失败", "unknown": "Telegram 未确认送达", "cancelled": "已取消"}[status]
-
-    def _send_detail(self, key: str) -> list[_Row]:
-        action = self.bot.store.get_action(key)
-        if action is None:
-            return [_Row("此发送记录已不可用。", "class:muted")]
-        scope = action["chat_id"], action["topic_id"]
-        if self.watching is not None and scope != self.watching:
-            return [_Row("此发送记录不属于当前会话。", "class:muted")]
-        updated = _stamp(action["updated_at"], "%Y-%m-%d %H:%M:%S")
-        rows = [
-            _Row(f"{self._send_status(action)}   {updated}   尝试 {action['attempts']} 次", "class:accent"),
-            _Row(f"发送记录 {key}   会话 {scope[0]}" + (f"   话题 #{scope[1]}" if scope[1] is not None else "")),
-        ]
-        for label, field in (("处理记录", "workflow_id"), ("回复的消息", "reply_to"),
-                             ("Telegram 消息 ID", "telegram_message_id"), ("关联待办", "intent_id")):
-            if action[field] is not None:
-                rows.append(_Row(f"{label} {action[field]}"))
-        if action["memory_id"] is not None:
-            rows.append(_Row(f"关联记忆 {action['memory_id']}，第 {action['memory_revision']} 版"))
-        if action["status"] == "unknown":
-            rows.append(_Row("消息可能已送达，Bot 不会自动重发。", "class:warn"))
-        if action["error"]:
-            error = _DELIVERY_ERRORS.get(action["error"], action["error"])
-            rows.extend([_Row(""), _Row("发送详情", "class:warn"), _Row(error)])
-        rows.extend([_Row(""), _Row("消息内容", "class:accent"), _Row(action["text"])])
-        return rows
-
-    def _inbox(self) -> list[_Row]:
-        where, scope = self._scope_filter("o.")
-        store = self.bot.store
-        pending = store._query(
-            "SELECT o.* FROM observation_events o LEFT JOIN observation_cursors c"
-            " ON c.chat_id = o.chat_id AND c.topic_id IS o.topic_id"
-            " WHERE o.sequence > COALESCE(c.last_processed, 0)" + where + " ORDER BY o.sequence LIMIT 24",
-            scope,
-        )
-        rows = [_Row("尚未处理完的记录", "class:accent")]
-        for event in pending:
-            payload = json.loads(event["payload_json"])
-            kind = _EVENT_TITLES.get(event["kind"], "事件")
-            media_hint = (payload.get("media") or {}).get("hint")
-            preview = logwatch.summary(payload.get("text") or payload.get("purpose") or media_hint, 72)
-            who = payload.get("sender_label") or ""
-            rows.append(_Row(f"{_stamp(event['received_at'], '%H:%M:%S')}   "
-                             f"{self._source(event)}{kind}  {who}  {preview}"))
-        if not pending:
-            rows.append(_Row("这里没有待处理内容。", "class:muted"))
-        rows.extend([_Row(""), _Row("最近收存的消息", "class:accent")])
-        where, scope = self._scope_filter()
-        messages = store._query(
-            "SELECT chat_id, topic_id, created_at, sender_label, is_bot, text FROM messages"
-            " WHERE 1" + where + " ORDER BY created_at DESC, message_id DESC LIMIT 15", scope,
-        )
-        for message in messages:
-            sender = "Bot" if message["is_bot"] else message["sender_label"]
-            rows.append(_Row(f"{_stamp(message['created_at'], '%H:%M:%S')}   {self._source(message)}{sender}  "
-                             f"{logwatch.summary(message['text'], 72)}"))
-        if not messages:
-            rows.append(_Row("这里还没有消息。", "class:muted"))
-        return rows
-
-    def _work(self) -> list[_Row]:
-        store = self.bot.store
-        where, scope = self._scope_filter()
-        waits = store._query(
-            "SELECT chat_id, topic_id, due_at, expires_at, purpose, intent_id, memory_id FROM agent_waits"
-            " WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)" + where
-            + " ORDER BY due_at IS NULL, due_at, created_at LIMIT 24",
-            (time.time(), *scope),
-        )
-        rows = [_Row("Bot 在等什么", "class:accent")]
-        for wait in waits:
-            rows.append(_Row(f"{self._source(wait)}{_wait_status(wait)}   {logwatch.summary(wait['purpose'], 96)}"))
-            links = [f"{label} {wait[key]}" for label, key in (("待办", "intent_id"), ("记忆", "memory_id"))
-                     if wait[key] is not None]
-            if links:
-                rows.append(_Row("   " + "   ".join(links), "class:muted"))
-        if not waits:
-            rows.append(_Row("没有设置等待。", "class:muted"))
-        rows.extend([_Row(""), _Row("还没完成的事项", "class:accent")])
-        intents = store._query(
-            "SELECT chat_id, topic_id, goal, anchor_message_id, owner_id, expires_at,"
-            " (SELECT COUNT(*) FROM agent_waits w WHERE w.intent_id = i.intent_id AND w.status = 'active') AS waits"
-            " FROM agent_intents i WHERE status = 'open'" + where + " ORDER BY created_at, intent_id LIMIT 24", scope,
-        )
-        for intent in intents:
-            anchor = f"（来自消息 #{intent['anchor_message_id']}）" if intent["anchor_message_id"] is not None else ""
-            rows.append(_Row(f"{self._source(intent)}{logwatch.summary(intent['goal'], 100)}{anchor}"))
-            details = []
-            if intent["owner_id"] is not None:
-                details.append(f"关联用户 {intent['owner_id']}")
-            if intent["expires_at"] is not None:
-                details.append(f"截至 {_stamp(intent['expires_at'], '%m-%d %H:%M')}")
-            if intent["waits"]:
-                details.append(f"等待 {intent['waits']} 项后续事件")
-            if details:
-                rows.append(_Row("   " + "   ".join(details), "class:muted"))
-        if not intents:
-            rows.append(_Row("没有未完成的事项。", "class:muted"))
-        return rows
-
-    def _memory_rows(self) -> list[_Row]:
-        scope = self.watching
-        if scope is None:
-            return [_Row("选一个会话查看记忆和来源。按 / 查找会话。", "class:muted")]
-        store = self.bot.store
-        rows = [_Row("当前记忆", "class:accent")]
-        for memory in store.recall_memories(*scope, limit=MAX_RECALL_RESULTS):
-            label = f"{_MEMORY_TITLES[memory['kind']]}  第 {memory['revision']} 版"
-            if memory["needs_review"]:
-                label += "  待复核"
-            preview = logwatch.summary(memory["summary"], 76)
-            rows.append(_Row(f"{label}   {preview}", "class:warn" if memory["needs_review"] else "",
-                             memory["memory_id"]))
-        if len(rows) == 1:
-            rows.append(_Row("这里还没有记忆。", "class:muted"))
-        rows.extend([_Row(""), _Row("最近事件", "class:accent")])
-        through = store._query(
-            "SELECT COALESCE(MAX(sequence), 0) FROM observation_events WHERE chat_id = ? AND topic_id IS ?", scope,
-        )[0][0]
-        for event in store.read_history(*scope, observed_through=through, limit=10):
-            kind = _EVENT_TITLES.get(event["type"], "事件")
-            payload = event["payload"]
-            preview = logwatch.summary(payload.get("text") or payload.get("reply_text"), 90)
-            rows.append(_Row(f"{_stamp(event['received_at'], '%H:%M:%S')}   {kind}   {preview}"))
-        return rows
-
-    def _memory_detail(self, key: str) -> list[_Row]:
-        if self.watching is None:
-            return [_Row("选一个会话查看记忆。", "class:muted")]
-        store = self.bot.store
-        chat_id, topic_id = self.watching
-        memory = store.get_memory(key, chat_id=chat_id, topic_id=topic_id, include_inactive=True)
-        if memory is None:
-            return [_Row("这条记忆已不可用。", "class:muted")]
-        status = {"active": "有效", "forgotten": "已忘记", "expired": "已过期"}
-        rows = [_Row(f"{_MEMORY_TITLES[memory['kind']]}   第 {memory['revision']} 版   "
-                     f"{status.get(memory['status'], '已停用')}", "class:accent"),
-                _Row(memory["summary"]), _Row(f"记忆 ID  {key}")]
-        certainty = "来自观察" if memory["certainty"] == "observed" else "由模型推断"
-        context = [certainty]
-        if memory["person_ids"]:
-            context.append("关联用户 " + "、".join(map(str, memory["person_ids"])))
-        if memory["tags"]:
-            context.append("标签 " + "、".join(memory["tags"]))
-        if memory["expires_at"] is not None:
-            context.append(f"有效至 {_stamp(memory['expires_at'], '%m-%d %H:%M')}")
-        rows.append(_Row("   ".join(context), "class:muted"))
-        if memory["needs_review"]:
-            rows.append(_Row("来源有变化，这条记忆需要复核。", "class:warn"))
-        rows.extend([_Row(""), _Row("来源摘录", "class:accent")])
-        for source in memory["sources"]:
-            label = f"记录 #{source['sequence']}"
-            if source["message_id"] is not None:
-                label += f"，消息 #{source['message_id']}"
-            if source["sender_id"] is not None:
-                label += f"，发送者 {source['sender_id']}"
-            excerpt = "（截取）" if source["truncated"] else ""
-            rows.append(_Row(f"{label}   {logwatch.summary(source['text'], 240)}{excerpt}"))
-        rows.extend([_Row(""), _Row("修订历史", "class:accent")])
-        for revision in store.memory_history(key, chat_id=chat_id, topic_id=topic_id)[-5:]:
-            rows.append(_Row(f"第 {revision['revision']} 版   {status.get(revision['status'], '已停用')}   "
-                             f"{logwatch.summary(revision['summary'], 100)}"))
-        return rows
-
-    def _view_rows(self) -> list[_Row]:
-        if self.detail_key is not None:
-            detail = (self._send_detail(self.detail_key) if self.page == "Outbox"
-                      else self._memory_detail(self.detail_key))
-            width = max(2, self._content_width() - 1)
-            return [_Row(part, row.style) for row in detail for line in row.text.split("\n")
-                    for part in _wrap_line(_text(line), width)]
-        if self.page == "Overview":
-            return self._overview()
-        if self.page == "Outbox":
-            return self._outbox()
-        if self.page == "Memory":
-            return self._memory_rows()
+    def _local_rows(self) -> list[_Row]:
         if self.page == "Logs":
             return [_Row(text, style) for style, text in self.logs.lines(self.watching)] or [
                 _Row("等待运行日志。", "class:muted")]
-        if self.page == "Inbox":
-            return self._inbox()
-        if self.page == "Work":
-            return self._work()
         return [
             _Row("查看会话", "class:accent"),
             _Row("1–6 或 ←→    切换页面"),
@@ -809,21 +919,15 @@ class _Panel:
     def _current_key(self) -> str | None:
         return self.rows[self._content_cursor().y].key if self.rows else None
 
-    def _load_view(self, *, keep: str | None = None) -> bool:
+    def _set_rows(self, rows: list[_Row], *, keep: str | None = None) -> None:
         key = keep if keep is not None else self._current_key()
         select_first = not self.rows or key is not None
-        try:
-            self.rows = self._view_rows()
-        except Exception as exc:
-            self.rows = [_Row(f"此页面读取失败（{type(exc).__name__}），按 r 重试。", "class:warn")]
-            self.content_row = 0
-            return False
+        self.rows = rows
         self.content_row = min(self.content_row, max(0, len(self.rows) - 1))
         if self.detail_key is None and select_first:
             selectable = {row.key: index for index, row in enumerate(self.rows) if row.key is not None}
             if selectable:
                 self.content_row = selectable.get(key, next(iter(selectable.values())))
-        return True
 
     def _filter_topics(self, _buffer=None) -> None:
         selected = self.topic_keys[self.topic_row] if self.topic_keys else self.watching
@@ -836,42 +940,101 @@ class _Panel:
                     label = "全部会话 all topics"
                 else:
                     chat_id, topic_id = scope
-                    title = self.bot.chat_titles.get(chat_id, "")
+                    title = self.live.chat_titles.get(chat_id, "")
                     label = f"{title} {chat_id} {f'#{topic_id}' if topic_id is not None else ''}".casefold()
                 if all(term in label for term in terms):
                     matches.append(scope)
             self.topic_keys = matches
         self.topic_row = self.topic_keys.index(selected) if selected in self.topic_keys else 0
 
+    def _view(self) -> _View:
+        width = max(2, self._content_width() - 1) if self.detail_key is not None else 0
+        return _View(self.page, self.watching, self.send_filter, self.detail_key, width)
+
+    def _request_view(self) -> None:
+        if self.page in {"Logs", "Help"}:
+            self._set_rows(self._local_rows())
+        else:
+            self._view_changed.set()
+
     def _refresh(self, *, manual: bool = False) -> None:
         self.last_refresh = time.monotonic()
-        self.last_poll_error = self.bot.stats.poll_error
-        try:
-            snapshot = logwatch.status_snapshot(self.bot.store)
-        except Exception as exc:
-            self.refresh_error = f"界面刷新失败（{type(exc).__name__}），按 r 重试。"
-            return
-        self.totals = snapshot["totals"]
-        self.scopes = {(row["chat_id"], row["topic_id"]): row for row in snapshot["scopes"]}
-        self.updated_at = snapshot["at"]
-        self.refresh_error = ""
-        self._filter_topics()
-        if self.watching is not None and self.watching not in self.scopes:
-            self.watching = None
-            self._reset_view()
-            self._notify("所选会话已不可用，正在查看全部会话。")
-        elif self._load_view() and manual:
-            self._notify("已刷新")
+        self._refresh_topics = True
+        if manual:
+            self._manual_refresh = True
+            self._notify("正在刷新…")
+        self._view_changed.set()
+
+    async def _read_views(self) -> None:
+        # Only one read can be in flight. Navigation during that read replaces
+        # the requested view instead of queueing database work for each key.
+        while True:
+            await self._view_changed.wait()
+            self._view_changed.clear()
+            view = self._view()
+            refresh, self._refresh_topics = self._refresh_topics, False
+            manual, self._manual_refresh = self._manual_refresh, False
+            if not refresh and view.page in {"Logs", "Help"}:
+                continue
+            try:
+                snapshot, rows = await self.runtime.read(
+                    self.config, view, self.live, None if refresh else self.snapshot,
+                )
+            except Exception as exc:
+                self.refresh_error = f"界面读取失败（{type(exc).__name__}），按 r 重试。"
+                if view == self._view() and not self.rows:
+                    self._set_rows([_Row(self.refresh_error, "class:warn")])
+                self.app.invalidate()
+                continue
+            self.refresh_error = ""
+            if snapshot is not self.snapshot:
+                self.snapshot = snapshot
+                self.scopes = snapshot.scopes
+                self._filter_topics()
+                if self.watching is not None and self.watching not in self.scopes:
+                    self.watching = None
+                    self._reset_view()
+                    self._notify("所选会话已不可用，正在查看全部会话。")
+                    self.app.invalidate()
+                    continue
+            if rows is not None and view == self._view():
+                self._set_rows(rows, keep=self._keep)
+                self._keep = None
+            if manual:
+                self._notify("已刷新")
+            self.app.invalidate()
+
+    async def _update_status(self, *, toggle: bool = False) -> None:
+        pending = {scope: row["pending"] for scope, row in self.scopes.items() if row["pending"]}
+        live = await self.runtime.status(pending, toggle=toggle)
+        previous, self.live = self.live, live
+        if previous.chat_titles != live.chat_titles:
+            self._filter_topics()
+        if self.page == "Overview" and (previous.poll_error != live.poll_error
+                or previous.telegram_privacy_restricted != live.telegram_privacy_restricted
+                or previous.queue_status != live.queue_status or previous.chat_titles != live.chat_titles):
+            self._request_view()
+        elif self.page in {"Overview", "Outbox"} and previous.paused != live.paused:
+            self._request_view()
+        if toggle:
+            self._notify("已暂停新发送，Bot 仍在收取和处理消息。" if live.paused
+                         else "已恢复发送，Bot 会重新检查待发回复。")
+        if previous != live or toggle:
+            self.app.invalidate()
+
+    async def _watch_status(self) -> None:
+        while True:
+            await self._update_status()
+            await asyncio.sleep(_STATUS_SECONDS)
 
     def _before_render(self, app: Application[None]) -> None:
         size = app.output.get_size()
         resized = size.columns != self.columns
         self.columns, self.height = size.columns, size.rows
-        if (time.monotonic() - self.last_refresh >= _REFRESH_SECONDS
-                or self.last_poll_error != self.bot.stats.poll_error):
+        if time.monotonic() - self.last_refresh >= _REFRESH_SECONDS:
             self._refresh()
-        elif self.page == "Logs" or (resized and self.detail_key is not None):
-            self._load_view()
+        if self.page == "Logs" or (resized and self.detail_key is not None):
+            self._request_view()
 
     def _notify(self, message: str) -> None:
         self.notice = message
@@ -886,6 +1049,9 @@ class _Panel:
         self.app.layout.focus(self.content)
 
     def _select_scope(self, scope: _Scope | None) -> None:
+        if scope is not None and scope not in self.scopes:
+            self._notify("这个会话已不可用。")
+            return
         changed = self.watching != scope
         self.watching = scope
         self._leave_topics()
@@ -898,7 +1064,8 @@ class _Panel:
         self.rows = []
         self.content_row = 0
         self.follow_logs = True
-        self._load_view()
+        self._keep = None
+        self._request_view()
 
     def _select_page(self, page: str) -> None:
         self.page = page
@@ -921,12 +1088,16 @@ class _Panel:
         self.detail_key = key
         self.content_row = 0
         self._leave_topics()
-        self._load_view()
+        self.rows = []
+        self._keep = None
+        self._request_view()
 
     def _close_detail(self) -> None:
         key, self.detail_key = self.detail_key, None
         self.content_row = 0
-        self._load_view(keep=key)
+        self.rows = []
+        self._keep = key
+        self._request_view()
 
     def _scroll(self, delta: int, *, topics: bool) -> None:
         if self.confirm_stop:
@@ -941,13 +1112,9 @@ class _Panel:
         self.follow_logs = False
 
     def _toggle_sends(self) -> None:
-        if self.bot.stats.paused:
-            self.bot.resume()
-            self._notify("已恢复发送，Bot 会重新检查待发回复。")
-        else:
-            self.bot.pause()
-            self._notify("已暂停新发送，Bot 仍在收取和处理消息。")
-        self._load_view()
+        if self._send_toggle is None or self._send_toggle.done():
+            self._notify("等待 Bot 处理发送开关…")
+            self._send_toggle = self.app.create_background_task(self._update_status(toggle=True))
 
     def _toggle_help(self) -> None:
         if self.page == "Help":
@@ -963,7 +1130,7 @@ class _Panel:
         self.confirm_stop = False
 
     def _stop_bot(self) -> None:
-        self.stop.set()
+        self.runtime.request_stop()
         self.app.exit()
 
     def _keys(self) -> KeyBindings:
@@ -1060,20 +1227,41 @@ class _Panel:
 
         return keys
 
-    async def run(self) -> None:
+    async def run(self, close: Future[None]) -> None:
         async def exit_on_stop() -> None:
-            await self.stop.wait()
+            await asyncio.shield(asyncio.wrap_future(close))
             if not self.app.is_done:
                 self.app.exit()
 
+        def start_tasks() -> None:
+            self.app.create_background_task(exit_on_stop())
+            self.app.create_background_task(self._read_views())
+            self.app.create_background_task(self._watch_status())
+
         with _capture_terminal_logs(self.logs):
-            await self.app.run_async(pre_run=lambda: self.app.create_background_task(exit_on_stop()),
-                                     handle_sigint=False, set_exception_handler=False)
+            await self.app.run_async(pre_run=start_tasks, handle_sigint=False, set_exception_handler=False)
 
 
 async def run_panel(bot: GroupAgent, config: AppConfig, stop: asyncio.Event) -> None:
+    runtime = _PanelRuntime(bot, stop)
+    close: Future[None] = Future()
+
+    def terminal_thread() -> None:
+        async def display() -> None:
+            await _Panel(runtime, config).run(close)
+
+        asyncio.run(display())
+
+    terminal = asyncio.create_task(asyncio.to_thread(terminal_thread))
+    stopped = asyncio.create_task(stop.wait())
     try:
-        await _Panel(bot, config, stop).run()
+        await asyncio.wait((terminal, stopped), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        close.set_result(None)
+        stopped.cancel()
+        await asyncio.gather(terminal, stopped, return_exceptions=True)
+    try:
+        terminal.result()
     except EOFError:
         stop.set()
     except Exception as exc:

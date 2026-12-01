@@ -402,7 +402,7 @@ class SendRecord:
 class Store:
     """One SQLite file, WAL, explicit transactions. No ORM, no async."""
 
-    def __init__(self, path: Path | str, *, clock: Any = None) -> None:
+    def __init__(self, path: Path | str, *, clock: Any = None, read_only: bool = False) -> None:
         self.path = Path(path)
         # Time base. Defaults to wall clock. The application injects the same
         # clock its scheduler uses, so budget windows and stored timestamps
@@ -411,8 +411,12 @@ class Store:
         # Late-bound to the module function so a caller (or a test harness in
         # another process) that patches `store._now` still controls time.
         self._clock = clock or (lambda: _now())
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path), timeout=15.0)
+        if read_only:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         # One connection, many coroutines. `sqlite3` connections are not safe
         # to interleave: two topics finishing a turn at the same moment would
@@ -423,13 +427,14 @@ class Store:
         # from inside an existing write.
         self._lock = threading.RLock()
         self._write_state = threading.local()
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=FULL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(SCHEMA)
-        self._migrate_observation_cursors()
-        self._migrate_conversation_continuity()
-        self._migrate_experience_memory()
+        if not read_only:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(SCHEMA)
+            self._migrate_observation_cursors()
+            self._migrate_conversation_continuity()
+            self._migrate_experience_memory()
         self._conn.create_function("casefold", 1, lambda value: str(value or "").casefold(),
                                    deterministic=True)
 
@@ -620,6 +625,16 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[Store]:
+        """Read committed state through a connection owned by the calling thread."""
+        reader = Store(self.path, clock=self._clock, read_only=True)
+        try:
+            reader._conn.execute("BEGIN")
+            yield reader
+        finally:
+            reader.close()
 
     @contextmanager
     def batch(self) -> Iterator[None]:

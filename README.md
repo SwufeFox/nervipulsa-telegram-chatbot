@@ -196,6 +196,10 @@ Click a tab or press `1`–`6` to switch views. On the send page (发送), press
 to filter by status. Press `Enter` to open a send or memory, and `Esc` to go back.
 Press `?` for keys, `r` to refresh, or `q` to confirm shutdown.
 
+Database views load in the background. You can switch tabs, open help, and
+request shutdown while a view is loading. The send toggle confirms once the
+bot applies it.
+
 Press `p` to pause or resume sends across all topics. Ingest and autonomous
 decisions continue, and an already claimed send can finish. On resume, the
 outbox rechecks pending sends for freshness, expiry, and delivery limits.
