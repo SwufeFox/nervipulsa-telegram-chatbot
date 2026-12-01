@@ -47,7 +47,11 @@ from app.memory import (
     search_terms, like_pattern,
 )
 
-SCHEMA_VERSION = 5
+from .jobs import SCHEMA as JOB_SCHEMA
+from .reminders import SCHEMA as REMINDER_SCHEMA
+from .semantic import SCHEMA as SEMANTIC_SCHEMA
+
+SCHEMA_VERSION = 6
 MAX_OPEN_INTENTS = 32
 MAX_INTENT_ID_LENGTH = 200
 
@@ -141,6 +145,20 @@ CREATE TABLE IF NOT EXISTS observation_events (
 );
 CREATE INDEX IF NOT EXISTS observation_events_scope
     ON observation_events (chat_id, topic_id, sequence);
+CREATE INDEX IF NOT EXISTS observation_message_scope
+    ON observation_events (chat_id, topic_id, json_extract(payload_json, '$.message_id'), sequence);
+CREATE TABLE IF NOT EXISTS media_descriptions (
+    sequence       INTEGER PRIMARY KEY REFERENCES observation_events(sequence) ON DELETE CASCADE,
+    description    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scope_sessions (
+    chat_id        INTEGER NOT NULL,
+    topic_id       INTEGER,
+    scope_key      TEXT GENERATED ALWAYS AS (printf('%d:%d', chat_id, COALESCE(topic_id, 0))) STORED UNIQUE,
+    generation     TEXT,
+    model          TEXT
+);
 
 CREATE TABLE IF NOT EXISTS action_result_events (
     action_id TEXT PRIMARY KEY,
@@ -346,6 +364,17 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS actions_status ON actions (status, created_at);
 CREATE INDEX IF NOT EXISTS actions_scope ON actions (chat_id, topic_id, status);
+CREATE TABLE IF NOT EXISTS action_uploads (
+    action_id      TEXT PRIMARY KEY REFERENCES actions(action_id) ON DELETE CASCADE,
+    filename       TEXT NOT NULL,
+    data           BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS drop_finished_upload
+    AFTER UPDATE OF status ON actions
+    WHEN NEW.status IN ('sent', 'failed', 'unknown', 'cancelled')
+BEGIN
+    DELETE FROM action_uploads WHERE action_id = NEW.action_id;
+END;
 
 CREATE TABLE IF NOT EXISTS feedback_events (
     update_id     INTEGER PRIMARY KEY,
@@ -431,10 +460,10 @@ class Store:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=FULL")
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.executescript(SCHEMA)
+            self._conn.executescript(SCHEMA + REMINDER_SCHEMA + SEMANTIC_SCHEMA + JOB_SCHEMA)
             self._migrate_observation_cursors()
             self._migrate_conversation_continuity()
-            self._migrate_experience_memory()
+            self._migrate_actions_and_memory()
         self._conn.create_function("casefold", 1, lambda value: str(value or "").casefold(),
                                    deterministic=True)
 
@@ -508,8 +537,8 @@ class Store:
             conn.rollback()
             raise
 
-    def _migrate_experience_memory(self) -> None:
-        """Upgrade memory and feedback together; publish v5 only after success."""
+    def _migrate_actions_and_memory(self) -> None:
+        """Upgrade action content, memory, and feedback before publishing the schema version."""
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -517,6 +546,8 @@ class Store:
                 ("agent_waits", "memory_id", "TEXT"),
                 ("actions", "memory_id", "TEXT"),
                 ("actions", "memory_revision", "INTEGER"),
+                ("actions", "content_kind", "TEXT NOT NULL DEFAULT 'text'"),
+                ("actions", "file_id", "TEXT"),
             ):
                 columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
                 if name not in columns:
@@ -931,15 +962,35 @@ class Store:
 
     def read_history(self, chat_id: int, topic_id: int | None, *, query: str | None = None,
                      person_id: int | None = None, through_sequence: int | None = None,
-                     message_id: int | None = None, observed_through: int, limit: int = 5) -> list[dict[str, Any]]:
+                     before_sequence: int | None = None, message_id: int | None = None,
+                     reply_to: int | None = None, since: float | None = None,
+                     until: float | None = None, observed_through: int, limit: int = 5) -> list[dict[str, Any]]:
         self._validate_read(query, person_id, limit)
         if (type(observed_through) is not int or observed_through < 0
-                or (through_sequence is not None and not self._positive(through_sequence))
-                or (message_id is not None and not self._positive(message_id))):
+                or any(value is not None and not self._positive(value)
+                       for value in (through_sequence, before_sequence, message_id, reply_to))
+                or any(value is not None and (type(value) not in (float, int) or not math.isfinite(value))
+                       for value in (since, until))
+                or (since is not None and until is not None and since > until)):
             raise ValueError('invalid_source')
-        sql = ("SELECT * FROM observation_events WHERE chat_id=? AND topic_id IS ? AND sequence<=?"
-               " AND kind IN ('message','message_edit','bot_message','feedback','action_result')")
+        sql = ("SELECT o.*, d.description FROM observation_events o"
+               " LEFT JOIN media_descriptions d ON d.sequence=o.sequence"
+               " WHERE o.chat_id=? AND o.topic_id IS ? AND o.sequence<=?"
+               " AND o.kind IN ('message','message_edit','bot_message','feedback','action_result')")
         params: list[Any] = [chat_id, topic_id, min(observed_through, through_sequence) if through_sequence is not None else observed_through]
+        if before_sequence is not None:
+            sql += " AND o.sequence < ?"
+            params.append(before_sequence)
+        if reply_to is not None:
+            sql += " AND COALESCE(json_extract(payload_json, '$.reply_to_message_id'), json_extract(payload_json, '$.reply_to'))=?"
+            params.append(reply_to)
+        timestamp = "COALESCE(CAST(json_extract(payload_json, '$.created_at') AS REAL), o.received_at)"
+        if since is not None:
+            sql += f" AND {timestamp} >= ?"
+            params.append(since)
+        if until is not None:
+            sql += f" AND {timestamp} <= ?"
+            params.append(until)
         if person_id is not None:
             sql += " AND kind!='feedback' AND json_extract(payload_json, '$.sender_id')=?"
             params.append(person_id)
@@ -952,8 +1003,74 @@ class Store:
                     " COALESCE(json_extract(payload_json, '$.reply_text'), '')) LIKE ? ESCAPE '\\'" for _ in terms) + ')'
             params.extend(like_pattern(term) for term in terms)
         rows = self._query(sql + ' ORDER BY sequence DESC LIMIT ?', (*params, limit))
-        return [dict(sequence=row['sequence'], type=row['kind'], received_at=row['received_at'],
-                     payload=json.loads(row['payload_json'])) for row in reversed(rows)]
+        records = []
+        for row in reversed(rows):
+            payload = json.loads(row['payload_json'])
+            if row['description'] and isinstance(payload.get('media'), dict):
+                payload['media']['description'] = row['description']
+            records.append(dict(sequence=row['sequence'], type=row['kind'],
+                                received_at=row['received_at'], payload=payload))
+        return records
+
+    def history_sender(self, chat_id: int, topic_id: int | None, label: str, observed_through: int) -> int:
+        """Resolve an exact historical label to the same person across name changes."""
+        rows = self._query(
+            "SELECT DISTINCT json_extract(payload_json,'$.sender_id') AS sender_id"
+            " FROM observation_events WHERE chat_id=? AND topic_id IS ? AND sequence<=?"
+            " AND kind IN ('message','message_edit','bot_message')"
+            " AND json_type(payload_json,'$.sender_id')='integer'"
+            " AND casefold(json_extract(payload_json,'$.sender_label'))=? LIMIT 2",
+            (chat_id, topic_id, observed_through, label.strip().removeprefix('@').casefold()),
+        )
+        if not rows:
+            raise ValueError('sender_not_found')
+        if len(rows) > 1:
+            raise ValueError('sender_ambiguous_use_person_id')
+        return int(rows[0]['sender_id'])
+
+    def message_media(self, chat_id: int, topic_id: int | None, message_id: int,
+                      observed_through: int) -> dict[str, Any] | None:
+        """Read the most recent accepted version inside the workflow snapshot."""
+        if not self._positive(message_id):
+            return None
+        rows = self._query(
+            "SELECT json_extract(payload_json, '$.media') AS media FROM observation_events"
+            " WHERE chat_id=? AND topic_id IS ? AND sequence<=?"
+            " AND json_extract(payload_json, '$.message_id')=?"
+            " AND kind IN ('message','message_edit','bot_message') ORDER BY sequence DESC LIMIT 1",
+            (chat_id, topic_id, observed_through, message_id),
+        )
+        return json.loads(rows[0]['media']) if rows and rows[0]['media'] else None
+
+    def media_description(self, chat_id: int, topic_id: int | None, sequence: int) -> str | None:
+        rows = self._query(
+            "SELECT d.description FROM media_descriptions d JOIN observation_events o USING(sequence)"
+            " WHERE o.chat_id=? AND o.topic_id IS ? AND o.sequence=?", (chat_id, topic_id, sequence),
+        )
+        return rows[0]['description'] if rows else None
+
+    def save_media_description(self, chat_id: int, topic_id: int | None, sequence: int,
+                               description: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO media_descriptions (sequence,description)"
+                " SELECT sequence,? FROM observation_events WHERE chat_id=? AND topic_id IS ? AND sequence=?",
+                (description[:1500], chat_id, topic_id, sequence),
+            )
+
+    def scope_session(self, chat_id: int, topic_id: int | None) -> tuple[str | None, str | None]:
+        rows = self._query("SELECT generation,model FROM scope_sessions WHERE chat_id=? AND topic_id IS ?",
+                           (chat_id, topic_id))
+        return (rows[0]['generation'], rows[0]['model']) if rows else (None, None)
+
+    def set_scope_session(self, chat_id: int, topic_id: int | None, *,
+                          generation: str | None = None, model: str | None = None) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO scope_sessions (chat_id,topic_id,generation,model) VALUES (?,?,?,?)"
+                " ON CONFLICT(scope_key) DO UPDATE SET generation=COALESCE(excluded.generation,generation),"
+                " model=COALESCE(excluded.model,model)", (chat_id, topic_id, generation, model),
+            )
 
     def get_autonomous_call(self, activation_id: str, call_id: str, *, chat_id: int,
                             topic_id: int | None) -> dict[str, Any] | None:
@@ -1797,6 +1914,8 @@ class Store:
         max_unobserved: int = 0, expires_at: float | None = None,
         intent_id: str | None = None, resolves_intent: bool = False,
         memory_id: str | None = None, memory_revision: int | None = None,
+        content_kind: str = "text", file_id: str | None = None,
+        upload: tuple[str, bytes] | None = None,
     ) -> bool:
         """Record the intent once. Re-preparing the same ID is a no-op."""
         if (memory_id is None) != (memory_revision is None):
@@ -1821,13 +1940,20 @@ class Store:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO actions (action_id, workflow_id, chat_id, topic_id,"
                 " reply_to, text, observed_through, freshness, max_unobserved, status,"
-                " created_at, updated_at, expires_at, intent_id, resolves_intent, memory_id, memory_revision)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, updated_at, expires_at, intent_id, resolves_intent, memory_id, memory_revision,"
+                " content_kind, file_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (action_id, workflow_id, chat_id, topic_id, reply_to, text,
                  observed_through, freshness, max_unobserved, self._now(), self._now(),
-                 expires_at, intent_id, int(resolves_intent), memory_id, memory_revision),
+                 expires_at, intent_id, int(resolves_intent), memory_id, memory_revision, content_kind, file_id),
             )
+            if cursor.rowcount == 1 and upload is not None:
+                conn.execute("INSERT INTO action_uploads (action_id,filename,data) VALUES (?,?,?)",
+                             (action_id, *upload))
             return cursor.rowcount == 1
+
+    def action_upload(self, action_id: str) -> tuple[str, bytes] | None:
+        rows = self._query("SELECT filename,data FROM action_uploads WHERE action_id=?", (action_id,))
+        return (rows[0]['filename'], rows[0]['data']) if rows else None
 
     def claim_action(
         self, action_id: str, *, now: float | None = None,
@@ -2163,6 +2289,8 @@ class Store:
                  update_id, int(message.reply_to_bot)),
             )
             status = "message" if inserted.rowcount == 1 else "message_edit"
+            if payload.get("excluded_from_model"):
+                return status
             conn.execute(
                 "INSERT INTO observation_events"
                 " (update_id, chat_id, topic_id, kind, received_at, payload_json)"
@@ -2172,13 +2300,15 @@ class Store:
                     "sender_label": message.sender_label, "is_bot": message.is_bot,
                     "text": message.text, "created_at": message.created_at,
                     "reply_to_bot": message.reply_to_bot,
+                    **({"addressed": True} if payload.get("addressed") else {}),
                     "reply_to_message_id": payload.get("reply_to_message_id"),
                     # Only present when there was an attachment, so a plain
                     # text message keeps its old payload shape.
                     **({"media": {"kind": message.media_kind,
                                   "hint": message.media_hint,
                                   **({"file_id": message.media_file_id} if message.media_file_id else {}),
-                                  **({"preview": message.media_preview} if message.media_preview else {})}}
+                                  **({"preview": message.media_preview} if message.media_preview else {}),
+                                  **payload.get("attachment", {})}}
                        if message.media_kind else {}),
                 }, ensure_ascii=False)),
             )
@@ -2572,6 +2702,10 @@ class Store:
     def purge_chat(self, chat_id: int) -> None:
         """Delete all conversation data for one chat. Keeps no excerpts."""
         with self._write() as conn:
+            conn.execute("DELETE FROM semantic_scopes WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM reminders WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM background_jobs WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM scope_sessions WHERE chat_id=?", (chat_id,))
             conn.execute("DELETE FROM memory_sources WHERE memory_id IN (SELECT memory_id FROM memories WHERE chat_id=?)", (chat_id,))
             conn.execute("DELETE FROM memory_revisions WHERE chat_id=?", (chat_id,))
             conn.execute("DELETE FROM memories WHERE chat_id=?", (chat_id,))

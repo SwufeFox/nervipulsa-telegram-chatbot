@@ -127,7 +127,8 @@ def test_unmentioned_message_reaches_the_model_and_its_tool_sends(tmp_path):
             names = [s["function"]["name"] for s in agent.runtime.actor.tools]
             assert set(names) == {"send_message", "finish_silently", "wait_for_event",
                                   "wait_until", "update_state", "set_intent", "resolve_intent",
-                                  "remember", "recall_memories", "read_history", "forget_memory"}
+                                  "remember", "recall_memories", "read_history", "forget_memory",
+                                  "schedule_reminder", "list_reminders", "cancel_reminder"}
             assert [s["text"] for s in transport.sends] == ["Check the heap"]
             assert send_rows(tmp_path / "app.db") == [("sent", "Check the heap")]
         finally:

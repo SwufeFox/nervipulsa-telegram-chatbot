@@ -4,22 +4,20 @@ In production, ``GroupAgent._agent_for`` creates one ``NervipulsaAgent`` and
 Runtime per ``(chat_id, topic_id)``. That keeps the model transcript and tool
 binding inside a single chat/topic scope.
 
-The adapter accepts an injected tool catalog. Autonomous scopes receive the
-closed eleven-tool catalog from ``app.autonomous_tools``; callers without
-a catalog get ``EmptyToolCatalog`` and cannot act. Every Runtime has
-``python_host=False``, so Python execution tools and interpreters are never
-available.
+The adapter accepts the application's configured catalog from ``app.autonomous_tools``.
+Without a catalog it uses ``EmptyToolCatalog``. The Core Python host is disabled for
+every Telegram runtime.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from nervipulsa.config import Settings
-from nervipulsa.ports import ModelBackend, ModelResponse, ProviderFailure
+from nervipulsa.ports import ModelBackend, ModelRequest, ModelResponse, ProviderFailure
 from nervipulsa.providers import OpenAICompatibleBackend
 from nervipulsa.runtime import Runtime
 
@@ -110,6 +108,8 @@ class NervipulsaAgent:
         restore: bool = False,
         vision_resolver: Any | None = None,
         vision_observation_check: Any | None = None,
+        vision_options: dict[str, Any] | None = None,
+        compaction_model: str = "",
     ) -> None:
         if not system_prompt.strip():
             raise ValueError("a non-empty system prompt is required")
@@ -124,6 +124,9 @@ class NervipulsaAgent:
             timeout=timeout,
             adapter=settings.adapter,
         )
+        if compaction_model:
+            summary_backend = backend or build_backend(replace(settings, model=compaction_model), timeout=timeout)
+            self._backend = _SummaryBackend(self._backend, summary_backend, compaction_model)
         self._timeout = timeout
         self._tool_catalog = tool_catalog
         self._response_commit_hook = response_commit_hook
@@ -151,7 +154,7 @@ class NervipulsaAgent:
                         and transcript.event_ids[i] == envelope.get("event_id")
                         and vision_observation_check(envelope))
 
-            self._backend = VisionBackend(self._backend, vision_resolver, trusted)
+            self._backend = VisionBackend(self._backend, vision_resolver, trusted, **(vision_options or {}))
         self._lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
 
@@ -163,12 +166,13 @@ class NervipulsaAgent:
         async with self._lifecycle_lock:
             if self._runtime is not None:
                 return
-            from .autonomous_tools import CATALOG_TOOL_NAMES
+            from .autonomous_tools import CATALOG_TOOL_NAMES, AutonomousToolCatalog
 
             allowed = set()
             if self._tool_catalog is not None:
                 allowed = set(self._tool_catalog.names)
-                if allowed != set(CATALOG_TOOL_NAMES):
+                features = self._tool_catalog.features if isinstance(self._tool_catalog, AutonomousToolCatalog) else ()
+                if allowed != set(CATALOG_TOOL_NAMES + features):
                     raise RuntimeError(f"tool catalog exposes an unexpected set: {sorted(allowed)}")
 
             runtime = Runtime(
@@ -205,6 +209,13 @@ class NervipulsaAgent:
             runtime, self._runtime = self._runtime, None
             if runtime is not None:
                 await runtime.shutdown()
+
+    async def compact_context(self) -> dict[str, Any]:
+        async with self._lock:
+            runtime = self._runtime
+            if runtime is None:
+                return {"status": "skipped", "reason": "runtime_not_running"}
+            return await runtime.compact_context()
 
     async def ask(self, *, chat_id: int, prompt: str, tag: str) -> AgentResult:
         return await self._submit(prompt, tag=tag, observation=False)
@@ -325,6 +336,18 @@ class NervipulsaAgent:
 
 class BackendFailure(Exception):
     """Raised when the provider layer is unusable. Never swallowed silently."""
+
+
+class _SummaryBackend:
+    def __init__(self, backend: ModelBackend, summarizer: ModelBackend, model: str) -> None:
+        self.backend = backend
+        self.summarizer = summarizer
+        self.model = model
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        if request.purpose == "context_summary":
+            return await self.summarizer.complete(replace(request, model=self.model, max_output_tokens=2048))
+        return await self.backend.complete(request)
 
 
 def build_backend(settings: Settings, *, timeout: float) -> ModelBackend:

@@ -33,12 +33,14 @@ import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
 from . import logwatch
 from .agent import AgentAdapter, AgentResult
 from .autonomy import AutonomousLoop
+from .capabilities import ChatCapabilities
 from .config import AppConfig
 from .conversation import build_prompt, is_duplicate_of_history, parse_reply
 from .policy import (
@@ -50,6 +52,7 @@ from .policy import (
     TRIGGER_REPLY,
     TurnContext,
     proactive_score,
+    _mentions,
 )
 from .store import SendRecord, Store, StoredMessage
 from .telegram import (
@@ -147,6 +150,8 @@ class AgentSpec:
     restore: bool = False
     vision_resolver: Any = None
     vision_observation_check: Any = None
+    vision_options: dict[str, Any] | None = None
+    model: str | None = None
 
 
 class GroupAgent:
@@ -167,6 +172,7 @@ class GroupAgent:
         sleep: Callable[[float], Any] = asyncio.sleep,
         autonomy: AutonomousLoop | None = None,
         legacy_policy: bool = False,
+        capabilities: ChatCapabilities | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -183,7 +189,7 @@ class GroupAgent:
         )
         self.policy = policy or ParticipationPolicy(
             PolicyConfig(
-                proactive_enabled=config.proactive_enabled,
+                proactive_enabled=bool(config.proactive_enabled),
                 min_interval_seconds=config.proactive_min_interval_seconds,
                 max_per_hour=config.proactive_max_per_hour,
                 # This was configured and read into AppConfig but never reached
@@ -203,7 +209,8 @@ class GroupAgent:
         self._admin_note: str | None = None
         # How many inbound messages startup had to re-open. Diagnostic only.
         self.recovered_inbound = 0
-        self.stats = BotStats(proactive_enabled=config.proactive_enabled)
+        self.stats = BotStats(proactive_enabled=bool(config.proactive_enabled) if legacy_policy
+                              else config.proactive_enabled is not False)
         self._started = False
         self._recovered_sends: list[SendRecord] = []
         self._recovered_decisions: list[Any] = []
@@ -223,6 +230,7 @@ class GroupAgent:
         # for replaying old data, never as a fallback when the agent is unsure.
         self.autonomy: AutonomousLoop | None = None
         self.legacy_policy = legacy_policy
+        self.capabilities = None if legacy_policy else capabilities or ChatCapabilities(config, store, client)
         if autonomy is None and not legacy_policy:
             self.autonomy = AutonomousLoop(
                 store=self.store,
@@ -233,6 +241,8 @@ class GroupAgent:
                 max_batch_seconds=getattr(config, "max_batch_seconds", 15.0),
                 max_batch_observations=getattr(config, "max_batch_observations", 24),
                 send=self._send_action,
+                send_content=self._send_content,
+                capabilities=self.capabilities,
                 bot_name=config.bot_name,
                 bot_user_id=bot_user_id,
                 max_activations_per_hour=getattr(config, "max_activations_per_hour", 60),
@@ -251,6 +261,9 @@ class GroupAgent:
             self.autonomy.summary_chars = getattr(config, "log_summary_chars", 0)
         else:
             self.autonomy = autonomy
+            if autonomy is not None:
+                autonomy.capabilities = self.capabilities
+                autonomy._send_content = self._send_content
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -373,6 +386,8 @@ class GroupAgent:
             await asyncio.gather(*workers, return_exceptions=True)
         if self.autonomy is not None:
             await self.autonomy.drain()
+        if self.capabilities is not None:
+            await self.capabilities.shutdown()
         for (chat_id, topic_id), agent in list(self._agents.items()):
             try:
                 await agent.stop()
@@ -557,8 +572,15 @@ class GroupAgent:
             media_file_id=inbound.media_file_id,
             media_preview=inbound.media_preview,
         )
+        control = self._is_admin_command(message)
+        self_echo = inbound.is_bot and inbound.sender_id == self.bot_user_id
+        payload = _minimal_payload(inbound)
+        if control or self_echo:
+            payload["excluded_from_model"] = True
+        if message.reply_to_bot or _mentions(inbound.text, self.config.bot_name, self.config.bot_username):
+            payload["addressed"] = True
         status = self.store.record_inbound_message(
-            message, update_id=inbound.update_id, payload=_minimal_payload(inbound)
+            message, update_id=inbound.update_id, payload=payload,
         )
         if status == "duplicate_update":
             tick.duplicates += 1
@@ -570,7 +592,7 @@ class GroupAgent:
             effects.append(lambda: log.info(
                 "edited message chat_id=%s message_id=%s queued for review",
                 inbound.chat_id, inbound.message_id))
-            if self.autonomy is not None:
+            if self.autonomy is not None and not (control or self_echo):
                 effects.append(lambda: self.autonomy.note_activity(
                     inbound.chat_id, inbound.topic_id))
             if after_commit is None:
@@ -605,7 +627,7 @@ class GroupAgent:
 
         # Our own message echoed back by the API: keep it in the log for context,
         # but never open a turn on it.
-        if inbound.is_bot and inbound.sender_id == self.bot_user_id:
+        if self_echo:
             return
 
         # Admin commands are handled here and never become model input.
@@ -743,7 +765,8 @@ class GroupAgent:
         another's model view.
         """
         scope = f"chat_{chat_id}" if topic_id is None else f"chat_{chat_id}_topic_{topic_id}"
-        return f"tg_{scope}"
+        generation, _ = self.store.scope_session(chat_id, topic_id)
+        return f"tg_{scope}_{generation}" if generation else f"tg_{scope}"
 
     def _tool_catalog_for(self) -> Any:
         """One catalog per agent; the handler is rebound per workflow."""
@@ -751,7 +774,9 @@ class GroupAgent:
             return None
         from .autonomous_tools import AutonomousToolCatalog
 
-        return AutonomousToolCatalog()
+        capabilities = self.capabilities
+        return AutonomousToolCatalog(features=capabilities.tool_names if capabilities else (),
+                                     semantic_history=bool(capabilities and capabilities.semantic))
 
     def _response_hook_for(self, chat_id: int, topic_id: int | None) -> Any:
         """A hook bound to one scope, so concurrent topics cannot cross-talk.
@@ -771,6 +796,8 @@ class GroupAgent:
     async def _send_action(self, *, chat_id: int, topic_id: int | None, text: str,
                            reply_to: int | None) -> Any:
         """Transport boundary for an already-claimed action intent."""
+        if not self.config.allows_chat(chat_id):
+            return SendOutcome(SendStatus.FAILED, error="chat_not_allowed")
         outcome = await self.client.send_message(
             chat_id=chat_id, text=text, reply_to_message_id=reply_to, topic_id=topic_id,
         )
@@ -778,6 +805,11 @@ class GroupAgent:
                  chat_id, topic_id, outcome.status.value, self.client.dry_run,
                  safe_error_category(getattr(outcome, "error_category", None)))
         return outcome
+
+    async def _send_content(self, *, chat_id: int, **arguments: Any) -> SendOutcome:
+        if not self.config.allows_chat(chat_id):
+            return SendOutcome(SendStatus.FAILED, error="chat_not_allowed")
+        return await self.client.send_content(chat_id=chat_id, **arguments)
 
     def _count_pending_observations(self) -> int:
         """Unprocessed observations across all known scopes, for diagnostics."""
@@ -1218,6 +1250,17 @@ class GroupAgent:
         if existing is not None:
             return existing
         suffix = f"chat_{chat_id}" if topic_id is None else f"chat_{chat_id}_topic_{topic_id}"
+        _, saved_model = self.store.scope_session(chat_id, topic_id)
+        model = saved_model if saved_model in self.config.allowed_models else None
+        vision_options: dict[str, Any] = {}
+        if self.config.media_ffmpeg:
+            vision_options.update(attachment_resolver=self.client.download_attachment,
+                                  ffmpeg_path=self.config.media_ffmpeg)
+        if self.config.media_hybrid:
+            vision_options.update(
+                description_get=lambda sequence: self.store.media_description(chat_id, topic_id, sequence),
+                description_put=lambda sequence, text: self.store.save_media_description(chat_id, topic_id, sequence, text),
+            )
         spec = AgentSpec(
             chat_id=chat_id,
             workspace=Path(self.config.workspace) / suffix,
@@ -1228,6 +1271,8 @@ class GroupAgent:
             restore=self.autonomy is not None,
             vision_resolver=self.client.download_image,
             vision_observation_check=lambda envelope: self._trusted_observations(chat_id, topic_id, envelope),
+            vision_options=vision_options,
+            model=model,
         )
         try:
             agent = self._agent_factory(spec)
@@ -1242,7 +1287,9 @@ class GroupAgent:
 
     # -- admin -------------------------------------------------------------
 
-    ADMIN_COMMANDS = ("pause", "resume", "proactive", "stats", "purge", "help")
+    ADMIN_COMMANDS = ("pause", "resume", "proactive", "stats", "purge", "help", "status",
+                      "reminders", "task", "box", "model", "new", "compact")
+    LIVE_ADMIN_COMMANDS = frozenset({"help", "status", "reminders", "task", "box", "model", "new", "compact"})
 
     def hold_open_turns(self) -> int:
         """Close every open debounce window so shutdown can answer them.
@@ -1270,16 +1317,31 @@ class GroupAgent:
         text = message.text.strip()
         if not text.startswith("/"):
             return False
-        head = text.split(maxsplit=1)[0].lstrip("/").split("@")[0].lower()
+        parts = text.split(maxsplit=1)
+        head, _, addressed_bot = parts[0].lstrip("/").partition("@")
+        head = head.lower()
         if head not in self.ADMIN_COMMANDS:
             return False
+        if addressed_bot and addressed_bot.casefold() != self.config.bot_username.casefold():
+            return True
         if not self.config.is_admin(message.sender_id):
             tick.admin_refused += 1
             log.warning("refused admin command %r from non-admin %s",
                         head, message.sender_id)
             return True
 
-        argument = text.split(maxsplit=1)[1].strip().lower() if len(text.split(maxsplit=1)) > 1 else ""
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if head in self.LIVE_ADMIN_COMMANDS:
+            if self.autonomy is not None:
+                def submit() -> None:
+                    self._schedule(self._run_live_admin(message, head, argument))
+                if after_commit is None:
+                    submit()
+                else:
+                    after_commit.append(submit)
+            tick.admin_commands += 1
+            return True
+        argument = argument.lower()
         enabled = argument in {"on", "1", "true", "yes"}
         if head == "pause":
             note = "paused"
@@ -1316,6 +1378,93 @@ class GroupAgent:
             after_commit.append(success_log)
         return True
 
+    async def _run_live_admin(self, message: StoredMessage, command: str, argument: str) -> None:
+        assert self.autonomy is not None and self.capabilities is not None
+        scope = (message.chat_id, message.topic_id)
+        lock = self.autonomy._locks.setdefault(scope, asyncio.Lock())
+        async with lock:
+            try:
+                text = await self._live_admin_reply(scope, command, argument)
+            except Exception as exc:
+                log.warning("admin command failed chat_id=%s topic_id=%s command=%s error_type=%s",
+                            *scope, command, type(exc).__name__)
+                text = "操作失败，请查看运行日志。"
+            self.store.prepare_action(
+                action_id=f"admin_{message.chat_id}_{message.message_id}", workflow_id=None,
+                chat_id=message.chat_id, topic_id=message.topic_id, text=text[:4096],
+                reply_to=message.message_id, observed_through=self.store.observation_cursor(*scope),
+                freshness="bounded", max_unobserved=2**31 - 1, expires_at=self._clock() + 180,
+            )
+        await self.autonomy.flush_actions()
+
+    async def _live_admin_reply(self, scope: tuple[int, int | None], command: str, argument: str) -> str:
+        assert self.capabilities is not None
+        if command == "help":
+            return ("/status 查看状态 · /model 切换模型 · /new 新会话 · /compact 压缩上下文\n"
+                    "/reminders 查看提醒 · /task 查看任务 · 在命令后加 cancel 和编号可取消\n"
+                    "/proactive on 或 off 切换主动参与 · /pause 和 /resume 暂停和恢复发送\n"
+                    "/box reset 清空本话题工作区")
+        _, saved_model = self.store.scope_session(*scope)
+        current_model = saved_model if saved_model in self.config.allowed_models else self.config.model
+        if command == "status":
+            agent = self._agents.get(scope)
+            stats = getattr(agent, "stats", lambda: {})()
+            status = "已暂停" if self.stats.paused else "运行中"
+            text = f"发送 {status}\n模型 {current_model}\n主动参与 {'开' if self.stats.proactive_enabled else '关'}"
+            if stats.get("transcript_chars") is not None:
+                text += f"\n上下文 {stats['transcript_chars']}/{stats.get('context_limit_chars', '?')} 字符"
+            pending = len(self.store.pending_observations(*scope, limit=101))
+            return text + f"\n本话题待处理 {'100+' if pending > 100 else pending} 条"
+        if command in ("model", "new"):
+            choices = tuple(dict.fromkeys((self.config.model, *self.config.allowed_models)))
+            if command == "model" and not argument:
+                return f"当前模型 {current_model}\n可选模型\n" + "\n".join(choices) + "\n用 /model 模型名称 切换。"
+            if command == "model" and argument not in choices:
+                return "该模型不在本部署的可选列表。使用 /model 查看。"
+            if command == "new" and argument:
+                return "用 /new 开启本话题的新会话。"
+            agent = self._agents.pop(scope, None)
+            if agent is not None:
+                await agent.stop()
+            self._agent_failures.pop(scope, None)
+            if command == "new":
+                self.store.set_scope_session(*scope, generation=uuid.uuid4().hex[:16])
+                return "已开启本话题的新会话。群史、提醒和任务仍可查询。"
+            self.store.set_scope_session(*scope, model=argument)
+            return f"本话题已切换到 {argument}。"
+        if command == "compact":
+            agent = await self._agent_for(*scope)
+            compact = getattr(agent, "compact_context", None)
+            if compact is None:
+                return "本话题的运行时暂时无法压缩。"
+            result = await compact()
+            if result.get("status") == "applied":
+                return f"已压缩本话题上下文，节省 {result['chars_recovered']} 字符。"
+            return f"上下文保留原样。{result.get('reason', 'nothing_compactable')}"
+        verb, _, identifier = argument.partition(" ")
+        if command == "reminders":
+            if verb == "cancel" and identifier.strip():
+                return "已取消提醒。" if self.capabilities.reminders.cancel(scope, identifier.strip()) else "未找到本话题的提醒。"
+            reminders = self.capabilities.reminders.list(scope)
+            return "\n".join(
+                f"{item.reminder_id} {item.schedule} → {datetime.fromtimestamp(item.next_due_at, timezone.utc).isoformat()}"
+                for item in reminders
+            ) or "本话题暂无提醒。"
+        if command == "task":
+            if verb == "cancel" and identifier.strip():
+                result = self.capabilities.jobs.cancel(*scope, identifier.strip())
+                return "已请求取消。" if result.get("ok") else "未找到可取消的本话题任务。"
+            result = self.capabilities.jobs.list(*scope)
+            return "\n".join(f"{job['job_id']} {job['kind']} {job['status']}"
+                             for job in result.get("jobs", [])) or "本话题暂无后台任务。"
+        if command == "box" and argument == "reset":
+            workspace = self.capabilities.workspace
+            if workspace is None:
+                return "本部署未启用工作区。"
+            result = await workspace.reset(*scope)
+            return "已清空本话题工作区。" if result.get("ok") else "工作区暂时无法清空。"
+        return "使用 /box reset 清空本话题工作区。"
+
     def pause(self) -> None:
         self.stats.paused = True
         if self.autonomy is not None:
@@ -1331,6 +1480,7 @@ class GroupAgent:
     def set_proactive(self, enabled: bool) -> None:
         self.stats.proactive_enabled = enabled
         self.policy.config.proactive_enabled = enabled
+        self.config.proactive_enabled = enabled
 
     def purge(self, chat_id: int) -> None:
         self.store.purge_chat(chat_id)
@@ -1380,4 +1530,9 @@ def _minimal_payload(inbound: InboundMessage) -> dict[str, Any]:
         "reply_to_message_id": inbound.reply_to_message_id,
         "date": inbound.created_at,
         "len": len(inbound.text),
+        **({"attachment": {
+            "attachment_file_id": inbound.attachment_file_id,
+            **({"attachment_name": inbound.attachment_name} if inbound.attachment_name else {}),
+            **({"attachment_size": inbound.attachment_size} if inbound.attachment_size is not None else {}),
+        }} if inbound.attachment_file_id else {}),
     }

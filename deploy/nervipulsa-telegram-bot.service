@@ -1,0 +1,26 @@
+[Unit]
+Description=Nervipulsa Telegram bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=nervipulsa-telegram-bot
+StateDirectory=nervipulsa-telegram-bot
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/nervipulsa-telegram-bot
+Environment=BOT_WORKSPACE=state
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/nervipulsa-telegram-bot/bot.env
+ExecStart=/opt/nervipulsa-telegram-bot/venv/bin/nervipulsa-telegram-bot --config /etc/nervipulsa-telegram-bot/config.toml --no-console
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+KillSignal=SIGTERM
+# The runtime drains active turns, and a model request can take 15 minutes.
+TimeoutStopSec=20min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

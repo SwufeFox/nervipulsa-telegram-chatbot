@@ -41,12 +41,13 @@ max_turn_messages = 12
 history_messages = 24
 
 [proactive]
-# Off by default. Speaking unasked needs evidence, not optimism.
+# Set false for addressed conversations and follow-ups only. Omit it to let the
+# model consider ambient messages. /proactive on and off take effect while live.
 enabled = false
 # Floor between two unprompted messages, and the ceiling per hour.
 min_interval_seconds = 240
 max_per_hour = 4
-# Score a turn must reach before the bot speaks without being addressed.
+# The optional classifier below uses this threshold for ambient batches.
 min_confidence = 0.62
 
 [model]
@@ -64,6 +65,22 @@ max_output_tokens = 1000000
 # A long reply can legitimately take minutes. Keep this above the longest
 # reply you are willing to wait for, or a good request gets cut off mid-thought.
 request_timeout = 900.0
+# Optional model IDs on the same provider and credentials as the chat model.
+# classifier_model = "small-chat-model"
+# classifier_vision = true  # Enable for a classifier model that supports images.
+# compaction_model = "summary-model"
+# allowed_models = ["other-chat-model"]
+
+[features]
+# The schedule's local timezone for five-field cron expressions.
+reminder_timezone = "UTC"
+# Set both to enable semantic history. BOT_EMBEDDING_API_KEY is environment-only.
+# embedding_model = "embedding-model"
+# embedding_endpoint = "https://provider.example/v1/embeddings"
+# Set TINYFISH_API_KEY in the environment for search, web reads and research jobs.
+# media_ffmpeg = "ffmpeg"
+# media_hybrid = true
+# workspace_image = "python:3.13-slim"
 
 [runtime]
 # One runtime directory per (chat, topic) is created under here.

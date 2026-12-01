@@ -46,7 +46,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def _env_bool(name: str, default: bool | None) -> bool | None:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -83,7 +83,8 @@ class AppConfig:
     dry_run: bool = False
 
     # -- behaviour ---------------------------------------------------------
-    proactive_enabled: bool = False
+    # None preserves autonomous participation and leaves the legacy policy off.
+    proactive_enabled: bool | None = None
     debounce_seconds: float = 3.5
     max_turn_messages: int = 12
     history_messages: int = 24
@@ -149,6 +150,20 @@ class AppConfig:
     soul_path: str = ""
     introduction_path: str = ""
 
+    # Optional providers and execution environment. Secrets are environment-only.
+    classifier_model: str = ""
+    classifier_vision: bool = False
+    compaction_model: str = ""
+    allowed_models: tuple[str, ...] = ()
+    reminder_timezone: str = "UTC"
+    embedding_model: str = ""
+    embedding_endpoint: str = ""
+    embedding_api_key: str = field(default="", repr=False)
+    search_api_key: str = field(default="", repr=False)
+    media_ffmpeg: str = ""
+    media_hybrid: bool = False
+    workspace_image: str = ""
+
     # -- diagnostics -------------------------------------------------------
     log_level: str = "INFO"
     # Characters of message text to show in a log preview. 0 (the default)
@@ -211,6 +226,17 @@ class AppConfig:
             "request_timeout": self.request_timeout,
             "workspace": self.workspace,
             "db_path": self.db_path,
+            "classifier_model": self.classifier_model or "(disabled)",
+            "classifier_vision": self.classifier_vision,
+            "compaction_model": self.compaction_model or "(chat model)",
+            "allowed_models": list(self.allowed_models),
+            "reminder_timezone": self.reminder_timezone,
+            "embedding_model": self.embedding_model or "(disabled)",
+            "embedding_api_key": "set" if self.embedding_api_key else "missing",
+            "search_api_key": "set" if self.search_api_key else "missing",
+            "media_ffmpeg": self.media_ffmpeg or "(disabled)",
+            "media_hybrid": self.media_hybrid,
+            "workspace_image": self.workspace_image or "(disabled)",
         }
 
 
@@ -244,8 +270,10 @@ def load_config(
         "stale_observation_seconds",
         "max_activations_per_hour", "max_actions_per_hour",
         "min_action_interval_seconds",
+        "classifier_model", "compaction_model", "reminder_timezone", "embedding_model",
+        "embedding_endpoint", "media_ffmpeg", "workspace_image",
     )
-    bool_keys = ("dry_run", "proactive_enabled", "console_enabled")
+    bool_keys = ("dry_run", "proactive_enabled", "console_enabled", "media_hybrid", "classifier_vision")
     list_keys = ("allowed_chat_ids", "admin_user_ids")
 
     for key in scalar_keys:
@@ -265,9 +293,14 @@ def load_config(
                 except (TypeError, ValueError):
                     continue
             setattr(config, key, tuple(values))
+    models = file_data.get("allowed_models")
+    if isinstance(models, list):
+        config.allowed_models = tuple(dict.fromkeys(
+            item.strip() for item in models if isinstance(item, str) and item.strip()
+        ))
 
     config.unknown_keys = tuple(
-        sorted(set(file_data) - set(scalar_keys) - set(bool_keys) - set(list_keys))
+        sorted(set(file_data) - set(scalar_keys) - set(bool_keys) - set(list_keys) - {"allowed_models"})
     )
 
     # Environment overrides.
@@ -278,7 +311,8 @@ def load_config(
     config.bot_name = env.get("BOT_NAME", config.bot_name)
     config.poll_timeout = _env_int("TELEGRAM_POLL_TIMEOUT", config.poll_timeout)
     config.dry_run = _env_bool("BOT_DRY_RUN", config.dry_run)
-    config.proactive_enabled = _env_bool("BOT_PROACTIVE", config.proactive_enabled)
+    if "BOT_PROACTIVE" in env:
+        config.proactive_enabled = env["BOT_PROACTIVE"].strip().lower() in {"1", "true", "yes", "on"}
     config.debounce_seconds = _env_float("BOT_DEBOUNCE_SECONDS", config.debounce_seconds)
     config.history_messages = _env_int("BOT_HISTORY_MESSAGES", config.history_messages)
     config.proactive_min_interval_seconds = _env_float(
@@ -306,6 +340,14 @@ def load_config(
         except ValueError:
             pass
     config.request_timeout = _env_float("NERVIPULSA_TIMEOUT", config.request_timeout)
+    config.search_api_key = env.get("TINYFISH_API_KEY", "").strip()
+    config.embedding_api_key = env.get("BOT_EMBEDDING_API_KEY", "").strip()
+    config.embedding_endpoint = env.get("BOT_EMBEDDING_ENDPOINT", config.embedding_endpoint)
+    config.embedding_model = env.get("BOT_EMBEDDING_MODEL", config.embedding_model)
+    config.classifier_model = env.get("BOT_CLASSIFIER_MODEL", config.classifier_model)
+    config.compaction_model = env.get("BOT_COMPACTION_MODEL", config.compaction_model)
+    config.workspace_image = env.get("BOT_WORKSPACE_IMAGE", config.workspace_image)
+    config.media_ffmpeg = env.get("BOT_MEDIA_FFMPEG", config.media_ffmpeg)
 
     root = Path(config.workspace) if config.workspace else _default_workspace(env)
     config.workspace = str(root)

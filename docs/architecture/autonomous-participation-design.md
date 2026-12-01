@@ -233,7 +233,7 @@ Alice 的承诺和等待仍在。
 
 **实时匿名反馈与控制台。** 已确认 sent 的自主 action 和旧 sends 都可成为赞踩目标；失败、unknown 或别的聊天不行。真实票变更与反馈观察一起提交，带实际回复文字、票差和独立可空的 `action_id` / `decision_id`，不存反应者身份；无变化不创建模型观察。输入/轮询提交后才调度目标 topic，即使没有下一条人类消息也可看到反馈。它是关于那条回复的弱证据，可支持谨慎修订偏好，不代表某个人的要求，更不强制回复。只读报告涵盖两种来源，检查旧快照字段而不迁移它。
 
-控制台 `watch <chat_id> [topic_id]` 后，`memories [n]` 列 scoped 记忆，`memory <id>` 查看内容、修订和来源，`history [n]` 查看已接受的观察；等待和行动显示关联记忆 ID。依赖仍固定为 Core `5b0fe9c075379f5ae84d876c9bfd0d43e7d314d9` 与 PTB `22.8`。Core 仅恢复已提交模型视图；应用恢复 inbox/outbox、记忆和等待，不能恢复进行中的推理或承诺跨库存储原子性。
+控制台 `watch <chat_id> [topic_id]` 后，`memories [n]` 列 scoped 记忆，`memory <id>` 查看内容、修订和来源，`history [n]` 查看已接受的观察。等待和行动显示关联记忆 ID。当前依赖版本见 [集成契约](../INTEGRATION_CONTRACT.md)。Core 恢复已提交的模型视图，应用恢复 inbox/outbox、记忆和等待。
 
 ## Core 与 Telegram 应用的边界
 

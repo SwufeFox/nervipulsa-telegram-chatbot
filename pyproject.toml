@@ -10,11 +10,14 @@ requires-python = ">=3.11"
 dependencies = [
     # Pinned to a specific Core commit, never a floating branch. See
     # docs/INTEGRATION_CONTRACT.md before changing this line.
-    "nervipulsa @ git+https://github.com/SwufeFox/nervipulsa.git@5b0fe9c075379f5ae84d876c9bfd0d43e7d314d9",
+    "nervipulsa @ git+https://github.com/SwufeFox/nervipulsa.git@544f9ffb816fbbc86828c2cf7fb466baa3bdf4db",
     # The production Telegram transport. Pinned: PTB is pre-1.0-stable in the
     # sense that its async surface moves between minors, and the transport here
     # is written against the Bot methods of exactly this version.
     "python-telegram-bot==22.8",
+    "croniter>=7,<8",
+    "tzdata",
+    "httpx>=0.27,<0.29",
 ]
 
 [project.optional-dependencies]

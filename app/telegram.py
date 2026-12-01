@@ -6,9 +6,8 @@ Two things this module is careful about:
 rather than an exception, because a bot that dies on a service message is a bot
 that loses its poll cursor.
 
-**Send outcomes are three-valued.** A send either succeeded (we hold a message
-id), was definitively rejected by Telegram (4xx / a PTB `TelegramError` that is
-not a transport fault), or is *unknown* (timeout, connection reset, 5xx, a
+**Send outcomes are three-valued.** A send either succeeded, was definitively
+rejected by Telegram, or is *unknown* (timeout, connection reset, 5xx, a
 process that died mid-request). Collapsing unknown into failure is how a bot
 posts the same message twice.
 
@@ -30,8 +29,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Awaitable, Mapping, Protocol
 
+import httpx
 from httpx import PoolTimeout, create_ssl_context
-from telegram import Bot, ReplyParameters
+from telegram import Bot, InputFile, ReplyParameters
 from telegram.error import (
     BadRequest,
     Conflict,
@@ -39,7 +39,8 @@ from telegram.error import (
     TelegramError,
     TimedOut as TelegramTimedOut,
 )
-from telegram.request import HTTPXRequest
+from telegram.request import HTTPXRequest, RequestData
+from telegram.request._requestparameter import RequestParameter
 
 # Bot tokens appear inside Bot API URLs as `/bot<id>:<secret>/`, and PTB also
 # quotes the raw token in a few messages ("The token `123:abc` was rejected").
@@ -49,6 +50,11 @@ from telegram.request import HTTPXRequest
 # error gets pasted into an issue.
 _TOKEN_IN_URL = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
 _BARE_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+_FILE_ID = re.compile(r"[A-Za-z0-9_-]+")
+_EXTENDED_SEND_METHODS = {
+    "rich": "sendRichMessage", "sticker": "sendSticker", "reaction": "setMessageReaction",
+    "photo": "sendPhoto", "document": "sendDocument",
+}
 
 
 class SendStatus(StrEnum):
@@ -91,6 +97,9 @@ class InboundMessage:
     media_hint: str = ""
     media_file_id: str = ""
     media_preview: str = ""
+    attachment_file_id: str = ""
+    attachment_name: str = ""
+    attachment_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,10 +147,12 @@ def _telegram_error_category(exc: TelegramError) -> str:
         return "timeout"
     if isinstance(exc, TelegramNetworkError):
         return "network"
+    if type(exc) is TelegramError and str(exc) == "Invalid server response":
+        return "network"
     return "api_rejected"
 
 
-def _short(exc: BaseException) -> str:
+def _short(exc: BaseException, token: str | None = None) -> str:
     """A message that is safe to log: never carries the token.
 
     Some transport errors quote the request URL, and the URL contains the bot
@@ -151,6 +162,8 @@ def _short(exc: BaseException) -> str:
     text = str(exc).strip() or exc.__class__.__name__
     text = _TOKEN_IN_URL.sub("/bot<redacted>", text)
     text = _BARE_TOKEN.sub("<redacted-token>", text)
+    if token:
+        text = text.replace(token, "<redacted-token>")
     return text[:300]
 
 
@@ -181,10 +194,9 @@ def create_telegram_bot(token: str) -> Bot:
 class PythonTelegramBotTransport:
     """The production transport: python-telegram-bot's async `Bot`.
 
-    PTB owns the HTTP session, timeouts and response typing. This class only
-    maps the four calls the application makes onto it, and maps PTB's exception
-    tree onto the `rejected` / `indeterminate` split the rest of the app relies
-    on. `initialize()`/`shutdown()` are exposed as `start()`/`close()` so the
+    PTB owns the HTTP session and timeouts. This adapter maps its exceptions
+    onto the `rejected` / `indeterminate` split the rest of the app relies on.
+    `initialize()`/`shutdown()` are exposed as `start()`/`close()` so the
     session is opened and closed by the caller's lifecycle, not by import.
     """
 
@@ -195,8 +207,17 @@ class PythonTelegramBotTransport:
         self._next_download_at = 0.0
 
     async def download_image(self, file_id: str, max_bytes: int) -> bytes:
+        return await self.download_attachment(file_id, max_bytes)
+
+    async def download_attachment(self, file_id: str, max_bytes: int) -> bytes:
         """Download through Telegram's authenticated API with a hard streaming cap."""
-        import httpx
+        try:
+            return await self._download_attachment(file_id, max_bytes)
+        except (httpx.HTTPError, TelegramError, TimeoutError, KeyError, TypeError):
+            # HTTP exceptions can include the authenticated download URL.
+            raise RuntimeError("Telegram file download failed") from None
+
+    async def _download_attachment(self, file_id: str, max_bytes: int) -> bytes:
         from urllib.parse import urlsplit
 
         if max_bytes <= 0:
@@ -214,18 +235,22 @@ class PythonTelegramBotTransport:
                     raise ValueError("file too large")
                 url = file.file_path or ""
                 parsed = urlsplit(url)
-                if parsed.scheme != "https" or parsed.hostname != "api.telegram.org" or parsed.port not in (None, 443) or parsed.username or parsed.password:
+                if parsed.scheme != "https" or parsed.netloc.lower() not in {
+                    "api.telegram.org", "api.telegram.org:443",
+                }:
                     raise ValueError("unexpected file host")
                 async with httpx.AsyncClient(follow_redirects=False, timeout=10.0) as client:
-                    async with client.stream("GET", url) as response:
+                    async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
                         response.raise_for_status()
                         if response.status_code != 200:
                             raise ValueError("unexpected status")
+                        if response.headers.get("content-encoding", "identity").lower() != "identity":
+                            raise ValueError("unexpected content encoding")
                         size = response.headers.get("content-length")
-                        if size and int(size) > max_bytes:
+                        if size and size.isascii() and size.isdecimal() and int(size) > max_bytes:
                             raise ValueError("file too large")
                         data = bytearray()
-                        async for chunk in response.aiter_bytes(chunk_size=65536):
+                        async for chunk in response.aiter_raw(chunk_size=65536):
                             if len(data) + len(chunk) > max_bytes:
                                 raise ValueError("file too large")
                             data.extend(chunk)
@@ -245,7 +270,7 @@ class PythonTelegramBotTransport:
             category = _telegram_error_category(exc)
             raise TransportError(
                 kind="indeterminate" if category in {"timeout", "network"} else "rejected",
-                detail=_short(exc), category=category,
+                detail=_short(exc, getattr(self._bot, "token", None)), category=category,
             ) from exc
 
     async def close(self) -> None:
@@ -265,7 +290,7 @@ class PythonTelegramBotTransport:
                     category = "conflict"
             raise TransportError(
                 kind="indeterminate" if category in {"timeout", "network", "pool_timeout"} else "rejected",
-                detail=_short(exc), category=category,
+                detail=_short(exc, getattr(self._bot, "token", None)), category=category,
             ) from exc
 
     async def _dispatch(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +325,25 @@ class PythonTelegramBotTransport:
                 reply_parameters=reply_parameters,
             )
             return {"ok": True, "result": {"message_id": message.message_id}}
+
+        if method in _EXTENDED_SEND_METHODS.values():
+            # Use the same PTB request and URL for Rich Messages and explicit
+            # file-ID sends. PTB's typed file methods also accept local paths.
+            parameters = dict(payload)
+            for field in ("photo", "document"):
+                if isinstance(data := parameters.get(field), bytes):
+                    parameters[field] = InputFile(data, filename=parameters.pop("filename", None))
+            request_data = RequestData(parameters=[
+                RequestParameter.from_input(key, value) for key, value in parameters.items()
+            ])
+            try:
+                result = await self._bot.request.post(
+                    url=f"{self._bot.base_url}/{method}", request_data=request_data,
+                )
+            except (KeyError, TypeError):
+                raise TransportError(kind="indeterminate", detail="invalid Telegram response",
+                                     category="network") from None
+            return {"ok": True, "result": result}
 
         if method == "getMe":
             user = await self._bot.get_me()
@@ -361,6 +405,12 @@ class TelegramClient:
             raise RuntimeError("image downloads unavailable")
         return await downloader(file_id, max_bytes)
 
+    async def download_attachment(self, file_id: str, max_bytes: int) -> bytes:
+        downloader = getattr(self._transport, "download_attachment", None)
+        if downloader is None:
+            raise RuntimeError("attachment downloads unavailable")
+        return await downloader(file_id, max_bytes)
+
     # -- inbound -----------------------------------------------------------
 
     async def get_updates(
@@ -388,11 +438,53 @@ class TelegramClient:
         topic_id: int | None = None,
     ) -> SendOutcome:
         """Send, and classify the outcome into sent / failed / unknown."""
-        if self.dry_run:
-            self._dry_run_counter += 1
-            return SendOutcome(SendStatus.SENT, telegram_message_id=-self._dry_run_counter)
+        payload = self._message_target(chat_id, topic_id, reply_to_message_id)
+        payload["text"] = text
+        return await self._send("sendMessage", payload)
 
-        payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    async def send_content(
+        self, *, chat_id: int, topic_id: int | None, kind: str, content: str | bytes,
+        reply_to_message_id: int | None = None, filename: str | None = None,
+        caption: str | None = None,
+    ) -> SendOutcome:
+        """Send rich Markdown, a file ID, durable upload bytes, or an emoji reaction."""
+        rejected = SendOutcome(SendStatus.FAILED, error="invalid Telegram content",
+                               error_category="api_rejected")
+        if kind == "text" and isinstance(content, str):
+            return await self.send_message(chat_id=chat_id, topic_id=topic_id, text=content,
+                                           reply_to_message_id=reply_to_message_id)
+        method = _EXTENDED_SEND_METHODS.get(kind)
+        if method is None or not content:
+            return rejected
+        if kind == "reaction":
+            if not isinstance(content, str) or type(reply_to_message_id) is not int or reply_to_message_id <= 0:
+                return rejected
+            return await self._send(method, {
+                "chat_id": chat_id, "message_id": reply_to_message_id,
+                "reaction": [{"type": "emoji", "emoji": content}],
+            })
+
+        payload = self._message_target(chat_id, topic_id, reply_to_message_id)
+        if kind == "rich":
+            if not isinstance(content, str):
+                return rejected
+            payload["rich_message"] = {"markdown": content}
+        elif isinstance(content, str) and _FILE_ID.fullmatch(content):
+            payload[kind] = content
+        elif kind in {"photo", "document"} and isinstance(content, bytes):
+            payload[kind] = content
+            if filename is not None:
+                payload["filename"] = filename
+        else:
+            return rejected
+        if kind in {"photo", "document"} and caption is not None:
+            payload["caption"] = caption
+        return await self._send(method, payload)
+
+    @staticmethod
+    def _message_target(chat_id: int, topic_id: int | None,
+                        reply_to_message_id: int | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id}
         if reply_to_message_id is not None:
             payload["reply_parameters"] = {
                 "message_id": reply_to_message_id,
@@ -400,8 +492,17 @@ class TelegramClient:
             }
         if topic_id is not None:
             payload["message_thread_id"] = topic_id
+        return payload
+
+    async def _send(self, method: str, payload: dict[str, Any]) -> SendOutcome:
+        reaction = method == "setMessageReaction"
+        if self.dry_run:
+            if reaction:
+                return SendOutcome(SendStatus.SENT)
+            self._dry_run_counter += 1
+            return SendOutcome(SendStatus.SENT, telegram_message_id=-self._dry_run_counter)
         try:
-            response = await self._call("sendMessage", payload)
+            response = await self._call(method, payload)
         except TransportError as exc:
             if exc.kind == "rejected":
                 return SendOutcome(SendStatus.FAILED, error=exc.detail,
@@ -410,8 +511,12 @@ class TelegramClient:
             return SendOutcome(SendStatus.UNKNOWN, error=exc.detail,
                                error_category=safe_error_category(exc.category))
         result = response.get("result")
+        if reaction:
+            if result is True:
+                return SendOutcome(SendStatus.SENT)
+            return SendOutcome(SendStatus.UNKNOWN, error="no reaction confirmation in response")
         message_id = result.get("message_id") if isinstance(result, dict) else None
-        if isinstance(message_id, int):
+        if type(message_id) is int:
             return SendOutcome(SendStatus.SENT, telegram_message_id=message_id)
         return SendOutcome(SendStatus.UNKNOWN, error="no message_id in response")
 
@@ -480,6 +585,10 @@ def parse_update(update: Mapping[str, Any]) -> InboundMessage | None:
     date = message.get("date")
     media_kind, media_hint = _media_of(message)
     media_file_id, media_preview = _image_reference(message, media_kind)
+    attachment = _attachment(message, media_kind)
+    attachment_file_id = attachment.get("file_id")
+    attachment_name = attachment.get("file_name")
+    attachment_size = attachment.get("file_size")
 
     return InboundMessage(
         update_id=update_id,
@@ -500,22 +609,27 @@ def parse_update(update: Mapping[str, Any]) -> InboundMessage | None:
         media_hint=media_hint,
         media_file_id=media_file_id,
         media_preview=media_preview,
+        attachment_file_id=attachment_file_id if isinstance(attachment_file_id, str) else "",
+        attachment_name=attachment_name if isinstance(attachment_name, str) else "",
+        attachment_size=attachment_size if type(attachment_size) is int and attachment_size >= 0 else None,
     )
 
 
-def _image_reference(message: Mapping[str, Any], kind: str) -> tuple[str, str]:
+def _attachment(message: Mapping[str, Any], kind: str) -> Mapping[str, Any]:
+    item = message.get(kind)
     if kind == "photo":
-        photos = message.get("photo") or []
-        item = photos[-1] if photos else None
-        preview = ""
-    elif kind == "sticker":
-        item = message.get("sticker")
-        preview = ""
-        if isinstance(item, Mapping) and (item.get("is_animated") or item.get("is_video")):
-            item = item.get("thumbnail")
-            preview = "animated sticker static preview"
-    else:
+        item = item[-1] if isinstance(item, list) and item else None
+    return item if isinstance(item, Mapping) else {}
+
+
+def _image_reference(message: Mapping[str, Any], kind: str) -> tuple[str, str]:
+    if kind not in {"photo", "sticker"}:
         return "", ""
+    item: Any = _attachment(message, kind)
+    preview = ""
+    if kind == "sticker" and (item.get("is_animated") or item.get("is_video")):
+        item = item.get("thumbnail")
+        preview = "animated sticker static preview"
     file_id = item.get("file_id") if isinstance(item, Mapping) else None
     return (file_id if isinstance(file_id, str) else "", preview)
 

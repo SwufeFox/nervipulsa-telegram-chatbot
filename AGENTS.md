@@ -25,11 +25,11 @@ Long-term memory is pull-based: nothing is injected into ordinary payloads. The 
 
 - `app/` — runtime, Telegram integration, autonomy, persistence, config, prompts, console.
 - `app/prompts/` — `soul.md` (identity, hard limits) composed before `introduction.md` (participation, tone). `config.fox.toml` overrides both with the `fox-*` files.
-- `tests/` — 55 pytest modules; unit, integration, and real-runtime acceptance.
+- `tests/` contains pytest unit, integration, and real-runtime acceptance modules.
 - `experiments/` — offline probes, real-model quality runners, replay utilities. Never production entry points.
 - `docs/` — architecture notes, `INTEGRATION_CONTRACT.md`, `HUMAN_NATURALNESS.md`, `RUNTIME_GAPS.md`.
 - `docs/evaluations/` — dated JSON evidence from those runners; add a new file per run, don't rewrite history.
-- `tools/` — `prune-stuck-budget.py` only, and it is deliberately disabled (prints a notice, exits `2`). It is not a repair command.
+- `tools/install-runtime.sh` installs the Bot and its pinned Core. `deploy/` contains the Linux service unit.
 
 ## Development Commands
 
@@ -56,7 +56,7 @@ python -m app.main                     # live polling (there is no --live flag)
 - Inject what needs determinism: clocks, sleeps, transports, agent factories, model backends, tool handlers. Monotonic time for debounce, wall time for durable timestamps and budgets.
 - Scope everything by `(chat_id, topic_id)`, with `None` for no topic. Sessions, locks, prompts, memories, waits, and budgets are all scope-local.
 - Preserve durable ordering: commit ingress before advancing the poll cursor; record outbound intent before calling Telegram. Keep `failed` (definite rejection) and `unknown` (ambiguous) distinct — `unknown` is terminal and never auto-retried.
-- Keep the tool catalog closed at **11** tools (`send_message`, `finish_silently`, `wait_for_event`, `wait_until`, `update_state`, `set_intent`, `resolve_intent`, `remember`, `recall_memories`, `read_history`, `forget_memory`). Startup verifies the exposed set matches, and `python_host=False` keeps shell/Python/file access absent.
+- Keep the deployed tool catalog explicit. Startup compares its schemas with Core. The Core Python host stays disabled. Workspace jobs use the scoped Docker environment in `app/workspace.py`.
 - Tools validate before dispatch and reject with structured receipts (`status="rejected"`, `reason`, `executed=False`). Never raise model-supplied errors into the workflow; return a reason code.
 - Config precedence: dataclass defaults → file → environment → CLI flags. Files are discovered as `--config`, `BOT_CONFIG`, then `config.toml` / `config.local.toml` / `config.local.json`. Unknown keys are surfaced by `--check`.
 - Secrets (`TELEGRAM_BOT_TOKEN`, `NERVIPULSA_API_KEY`) come from the environment only and render as `set` / `missing`. Never log tokens; previews are bounded and scrubbed.
@@ -71,6 +71,7 @@ python -m app.main                     # live polling (there is no --live flag)
 - `app/autonomous_tools.py` — the closed catalog, schemas, validation.
 - `app/store.py` — SQLite schema, migrations, transactions, action/intent/memory state.
 - `app/memory.py` — memory bounds, literal search terms, bounded result shaping.
+- `app/capabilities.py` wires reminder, search, semantic history, and background job tools.
 - `app/agent.py`, `app/telegram.py` — Nervipulsa adapter and Bot API transport/error mapping.
 - `app/config.py` — config resolution and prompt composition.
 - `docs/INTEGRATION_CONTRACT.md` — authoritative compatibility boundary for upgrading Nervipulsa or python-telegram-bot.

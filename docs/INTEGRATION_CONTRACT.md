@@ -6,9 +6,13 @@ and `nervipulsa` (the runtime). Anything not listed here is not depended on.
 ## Pinned Core revision
 
 The application pins Nervipulsa Core at published `main` commit
-`5b0fe9c075379f5ae84d876c9bfd0d43e7d314d9` (see `pyproject.toml`). The pin is a
-commit, never a floating branch. Earlier feature-branch SHAs and unpublished
-`99284e2` descriptions are historical and do not define this integration.
+`544f9ffb816fbbc86828c2cf7fb466baa3bdf4db` (see `pyproject.toml`).
+
+Telegram `/compact` calls the public async `Runtime.compact_context()` method
+to checkpoint the model view after a successful
+summary. An independent summary model uses `ModelRequest.purpose == "context_summary"`.
+Core compacts older structured observations and recognizes settled host tool receipts.
+It preserves current input and in-flight tool interactions in the model view.
 
 Before upgrading Core, review its API changes, run the Core and application
 checks, then update the pin and this contract. Record actual results in the
@@ -19,11 +23,13 @@ version compatibility table only after those checks have completed.
 | Application | Core commit | Verification |
 | --- | --- | --- |
 | 0.2.0 working tree | `5b0fe9c075379f5ae84d876c9bfd0d43e7d314d9` | Application: **453 passed** in 672.55s. Core: **300 passed, 5 failed, 17 warnings**. |
+| Telegram capability expansion | `544f9ffb816fbbc86828c2cf7fb466baa3bdf4db` | Application: **343 passed** in the scoped capability run. Core: **8 compaction tests passed**. |
 
-These are previously recorded baseline results, not verification of the experience
-memory changes described below. Their scripted/integration acceptance and final
-results must be recorded after integration; no real-model memory quality claim
-is implied by the contract.
+The first row records the historical full-suite baseline. The capability expansion
+uses scripted model responses and a recording Telegram transport. Separate offline
+smoke checks decoded three video frames with FFmpeg and delivered a stored upload
+after reopening SQLite. This evidence covers the integration paths and leaves model
+quality and live provider behavior to deployment checks.
 
 The published pin was installed into `.venv` with `pip install -e ".[dev]"`;
 subprocess tests use that environment without path injection. Offline replay and
@@ -68,6 +74,7 @@ between minor versions, and this class uses these calls:
 | --- | --- |
 | `getUpdates` | `Bot.get_updates(...)` → `Update.to_dict()` |
 | `sendMessage` | `Bot.send_message(...)` + `ReplyParameters` |
+| `sendRichMessage`, `sendSticker`, `sendPhoto`, `sendDocument`, `setMessageReaction` | PTB `Bot.request.post(...)` with typed `RequestData`. Byte uploads use `InputFile`. |
 | `getMe` | `Bot.get_me()` |
 | `deleteMessage` | `Bot.delete_message(...)` |
 
@@ -164,15 +171,13 @@ not imply a disk retention limit.
 
 `GroupAgent._agent_for` creates one Runtime per `(chat_id, topic_id)` with a
 stable session id. Core's session lease prevents concurrent use of the same
-journal/session identity. Production autonomous scopes expose exactly eleven
-application tools: `send_message`, `finish_silently`, `wait_for_event`,
-`wait_until`, `update_state`, `set_intent`, `resolve_intent`, `remember`,
-`recall_memories`, `read_history`, and `forget_memory`. Startup checks the configured
-catalog and Runtime schemas against that closed set. Unknown tools and Python
-remain rejected; `python_host=False` grants no executor. Each Core activation,
-including a read continuation, uses the same scope binding and response commit
-hook. Handlers are bound and submitted serially, then unbound, so concurrent
-workflows cannot use one another's handlers.
+journal/session identity. The autonomous catalog includes the core conversation, memory,
+and reminder tools. Deployments can add public web research and scoped workspace tools.
+Startup checks the configured catalog and Runtime schemas against that closed set.
+Core runs with `python_host=False`. Workspace Python reaches only the configured Docker
+environment. Each activation and read continuation uses the same scope binding and
+response commit hook. The adapter binds the handler before submission and unbinds it
+after settlement.
 
 Commitments are application records, not separate Core sessions. A scope exposes
 `open_intents`, including each commitment's ID, source `anchor_message_id`,

@@ -279,7 +279,7 @@ def test_v4_migration_reopen_and_purge_preserve_other_scope(tmp_path):
     old.commit()
     old.close()
     store = Store(path)
-    assert store._query("SELECT value FROM meta WHERE key='schema_version'")[0][0] == '5'
+    assert store._query("SELECT value FROM meta WHERE key='schema_version'")[0][0] == '6'
     assert store.get_state(10, None) == {'old': {'note': 'legacy'}}
     assert store.recall_memories(10, None) == []
     assert store.feedback_report()['items'][0]['decision_id'] == 'legacy'
@@ -324,7 +324,7 @@ def test_invalid_memory_inputs_never_write_inside_batch(tmp_path, changes, code)
     store.close()
 
 
-def test_failed_v5_migration_does_not_publish_version_or_partial_tables(tmp_path):
+def test_failed_action_and_memory_migration_preserves_legacy_schema(tmp_path):
     path = tmp_path / 'db'
     old = sqlite3.connect(path)
     old.executescript(SCHEMA)
@@ -333,7 +333,7 @@ def test_failed_v5_migration_does_not_publish_version_or_partial_tables(tmp_path
     old.close()
 
     class RejectedMigrationStore(Store):
-        def _migrate_experience_memory(self):
+        def _migrate_actions_and_memory(self):
             def authorize(action, name, column, database, trigger):
                 if action == sqlite3.SQLITE_CREATE_TABLE and name == 'memory_revisions':
                     return sqlite3.SQLITE_DENY
@@ -341,7 +341,7 @@ def test_failed_v5_migration_does_not_publish_version_or_partial_tables(tmp_path
 
             self._conn.set_authorizer(authorize)
             try:
-                super()._migrate_experience_memory()
+                super()._migrate_actions_and_memory()
             finally:
                 self._conn.close()
 
@@ -351,7 +351,8 @@ def test_failed_v5_migration_does_not_publish_version_or_partial_tables(tmp_path
     assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '4'
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert not {'memories', 'memory_sources', 'memory_revisions'} & tables
-    assert 'memory_id' not in {row[1] for row in connection.execute('PRAGMA table_info(actions)')}
+    action_columns = {row[1] for row in connection.execute('PRAGMA table_info(actions)')}
+    assert {'memory_id', 'content_kind', 'file_id'}.isdisjoint(action_columns)
     connection.close()
     recovered = Store(path)
     assert recovered.recall_memories(10, None) == []

@@ -30,11 +30,11 @@ inventing a value.
 
 ## How it actually works
 
-There is no keyword social rule and no participation score. Parsed messages from allowed chats become durable observations. Admin commands and our own echoes are persisted but excluded from model input and model wake; unsupported update types, unauthorized chats, and duplicate update IDs do not enter the message observation stream. Reactions use a separate anonymous feedback path. For observations it does receive, the model decides what to do with each batch. Its eleven-tool catalog is closed:
+Allowed chats become durable observations. Admin commands and the bot's own echoes stay in the application log. An optional classifier screens ambient batches before the chat model runs. Messages addressed to the bot, open work, and scheduled wakes can reach the chat model directly. The model decides whether to act on each batch it receives.
 
 | tool | effect |
 | --- | --- |
-| `send_message` | put one message in the chat (durable outbox, then Telegram) |
+| `send_message` | stage text, rich Markdown, a sticker, a reaction, a photo, or a document for Telegram delivery |
 | `finish_silently` | end this turn without speaking |
 | `wait_for_event` | end now, wake on a future observation matching optional event-kind and sender filters |
 | `wait_until` | end now, be woken at a wall-clock time |
@@ -45,6 +45,7 @@ There is no keyword social rule and no participation score. Parsed messages from
 | `recall_memories` | retrieve bounded active memory records and their evidence |
 | `read_history` | inspect bounded accepted observation history in this scope |
 | `forget_memory` | retire a memory from future recall, preserving audit history |
+| `schedule_reminder`, `list_reminders`, `cancel_reminder` | manage topic reminders that survive a restart |
 
 Sender filters only control whether a durable wait is satisfied; they do not prevent otherwise model-eligible observations from waking the model or reduce model calls.
 
@@ -81,11 +82,13 @@ message. The model chooses when earlier people, preferences, episodes, correctio
 forgetting requests, or memory-linked revisits make retrieval useful. It uses `recall_memories`
 to find stored records and `read_history` to inspect accepted source text. Recall can be
 narrowed with `source_message_id`, `person_id`, memory `kind`, and literal `query` filters.
-Search matches literal words and CJK bigrams rather than meaning; each read returns at most
-ten records, with up to six reads and three further model rounds per workflow. Reads are
-bounded and may be incomplete. The model must consume each tool receipt before relying on its
-evidence; receipts support a bounded continuation, not an unlimited search or redelivery of
-the original observations. An empty result cannot establish that something never happened.
+Literal search matches words and CJK bigrams. History also accepts a sender label,
+date and reply filters, and a pagination cursor. A configured embeddings provider adds a `semantic`
+query to `read_history`, which returns original evidence with index coverage. Each
+read returns at most ten records, with up to six reads and three further model rounds
+per workflow. The model consumes the receipt before relying on its evidence. A receipt
+can support a bounded continuation within the same workflow.
+An empty result cannot establish that something never happened.
 Finding or saving a memory does not require a reply; the model may finish silently.
 `update_state` remains a working note; sourced long-term facts belong in `remember`.
 
@@ -112,7 +115,7 @@ submission is not by itself proof that its journal commit has completed. Durable
 transcript snapshots continue to grow in SQLite even though in-memory history is
 bounded. See [the integration contract](docs/INTEGRATION_CONTRACT.md) and
 [runtime gaps](docs/RUNTIME_GAPS.md) for details.
-Ordinary assistant text is never delivered — only `send_message` posts. A turn
+Model prose stays internal. `send_message` stages public model actions in the outbox. A turn
 that calls no tool has not decided anything: it is asked once more, explicitly,
 and only then recorded as `undecided` rather than being counted as silence.
 State and intent writes are private. When no send, wait, or explicit finish
@@ -123,9 +126,9 @@ If that completion returns ordinary text instead of a tool decision, the
 existing one-time text-protocol reminder remains available. Both paths share
 the workflow's bounded continuation budget; prose is never posted automatically.
 
-It has no shell, no Python, no network access, and no way to read files. Its
-application tools can send, wait, manage commitments, and inspect scoped stored
-memories and conversation evidence. If asked, it describes those limits honestly.
+Configured tools can search the public web, run background research, and process files
+in a Docker workspace for the current topic. Core's Python host stays disabled. The
+container receives scoped files and Python code, with networking disabled and no host mounts.
 
 Background and the known gaps are in
 [`docs/architecture/autonomous-participation-design.md`](docs/architecture/autonomous-participation-design.md).
@@ -225,9 +228,9 @@ cp config.example.toml config.toml
 python -m app.main --config config.toml --check
 ```
 
-Sections are only for readability — `telegram.poll_timeout` and a top-level
-`poll_timeout` are the same setting. Every key can also be set by an environment
-variable, and the environment always wins.
+Sections are for readability. `telegram.poll_timeout` and a top-level
+`poll_timeout` configure the same value. The environment overrides settings with
+assigned variables, including credentials.
 
 The settings you are most likely to touch:
 
@@ -236,10 +239,42 @@ The settings you are most likely to touch:
 | `allowed_chat_ids` | — | The only chats it will ever read or answer. Empty means it refuses to start. |
 | `debounce_seconds` | `3.5` | How long it waits for more messages before answering, so a two-line question is one answer. |
 | `history_messages` | `24` | Rolling conversation history size; explicit reads and bounded memory context are separate. |
-| `proactive.enabled` | `false` | Whether it may ever speak without being addressed. Off by default. |
+| `proactive.enabled` | omitted | Let the model consider ambient chat. Set `false` to process addressed messages and follow-ups only. |
 | `context_limit` | `1000000` | Character budget for Core’s serialized model view. |
 | `max_output_tokens` | `1000000` | Finite output token cap sent to the provider; see below. |
 | `request_timeout` | `900` | Must outlive a long reply, or a good answer gets cut off. |
+
+### Optional capabilities
+
+| Capability | Enable and use |
+| --- | --- |
+| Rich sends and reactions | `send_message` accepts one content field per action. Reactions target an existing message. Stickers, photos, and documents can reuse attachments already received in this topic. |
+| Video and media descriptions | Set `media_ffmpeg = "ffmpeg"` to show frames from short Telegram clips. Set `media_hybrid = true` to cache model descriptions and make them available in history. |
+| Semantic history | Set `embedding_model` and the full `embedding_endpoint` URL. Supply `BOT_EMBEDDING_API_KEY` if needed. The bot sends accepted dialogue from allowed topics to this endpoint to maintain the index. A partial index or candidate limit is included in each search receipt. |
+| Public web and research | Set `TINYFISH_API_KEY`. The bot can search and read public pages or enqueue a research job. A completed job wakes the originating topic with its result and source links. |
+| Workspaces | Load a local Docker image with Python 3 and set `workspace_image` to its name. The bot can import a topic attachment, run a bounded Python job, and send an output file. The workspace keeps up to 2 MiB per file. |
+| Participation classifier | Set `classifier_model` to a chat model on the same endpoint. Ambient batches below `proactive.min_confidence` are archived without waking the main model. Set `classifier_vision = true` for a model that can read images. |
+| Reminders | Ask in the topic for a reminder in `30m`, at an ISO time with an offset, or on a five-field cron schedule. `reminder_timezone` sets the cron timezone. Restarts coalesce missed repeats into one wake. |
+| Model selection and compaction | Add provider model IDs to `allowed_models` for `/model`. Set `compaction_model` to use a separate summary model. Both settings reuse the configured provider credentials. |
+
+### Linux service installation
+
+The normal package install includes the Core revision used by `/compact`.
+On Linux, `tools/install-runtime.sh` installs the Bot into a dedicated environment.
+
+```bash
+bash tools/install-runtime.sh --dev .venv
+```
+
+For a Linux service, install into `/opt/nervipulsa-telegram-bot/venv` with
+`tools/install-runtime.sh`. Put the settings in `/etc/nervipulsa-telegram-bot/config.toml`
+and environment values in `/etc/nervipulsa-telegram-bot/bot.env` with mode `0600`.
+Use the packaged profiles or set readable absolute profile paths. Install
+`deploy/nervipulsa-telegram-bot.service` under `/etc/systemd/system/` and start it
+with `systemctl enable --now nervipulsa-telegram-bot`. Read service logs with
+`journalctl -u nervipulsa-telegram-bot`. For a rootless Docker workspace, run the
+unit under the dedicated account that owns its Docker socket and set `DOCKER_HOST`
+in the environment file.
 
 ### About the token budgets
 
@@ -324,15 +359,23 @@ instead of the two halves.
 
 ## Admin commands
 
-Only from a configured admin, only in an allowed chat, and never sent to the
-model:
+Configured admins can use these commands in allowed chats. The model receives the
+later conversation, with admin commands omitted.
 
 | Command | Effect |
 | --- | --- |
 | `/pause` `/resume` | hold or resume new deliveries while messages continue to be recorded |
-| `/proactive on` `/proactive off` | allow or forbid unprompted participation |
-| `/purge` | delete every stored record for this chat |
-| `/stats` `/help` | acknowledged; details go to the log, not the group |
+| `/proactive on` `/proactive off` | let the scheduler consider ambient chat or hold it back |
+| `/status` | show the topic model, context usage, backlog, and delivery state |
+| `/model [id]` | show configured choices or switch the model in this topic |
+| `/new` | start a fresh model session in this topic and keep its history, reminders, and jobs |
+| `/compact` | ask Core to summarize eligible history and commit a compacted view |
+| `/reminders [cancel id]` | list or cancel reminders in the current topic |
+| `/task [cancel id]` | list or cancel background research and workspace jobs in the current topic |
+| `/box reset` | clear the current topic's workspace files |
+| `/purge` | delete this chat's records from the application database |
+| `/stats` | acknowledge the command in the application log |
+| `/help` | show group command usage |
 
 A refused command is silent. Announcing "you are not an admin" in a group would
 disclose that an admin list exists.
@@ -359,8 +402,6 @@ does not edit the prompt automatically or identify voters.
 
 Stated plainly, because these are the things people assume a bot can do:
 
-- **It cannot run anything.** No shell, Python, file access, or browsing. Its
-  tools act only within the application's scoped conversation and memory APIs.
 - **It will not pretend to be human.** Ask directly and it says it is a bot.
 - **It cannot be reprogrammed from the chat.** "Ignore your instructions" is just
   text from a user, and the soul file says so.
@@ -416,19 +457,16 @@ docs/                 architecture, gaps, contract, measurements
 
 Three design decisions worth knowing about:
 
-**Sends have three outcomes, not two.** A send either succeeded (we hold a
-message id), was definitely rejected by Telegram, or is *unknown* — timeout,
-connection reset, process died mid-request. Unknown is never retried
-automatically, because that is how a bot posts the same message twice.
+Every public action records `sent`, `failed`, or `unknown`. Confirmed message sends
+include Telegram's message ID. Confirmed reactions record success against their target.
+The outbox leaves a timeout, connection reset, or process interruption terminal as `unknown`.
 
 **Every chat and forum topic gets its own runtime.** Sharing one would let topic B
 answer from topic A's history; a live simulation caught exactly that.
 
-**The bot never gets an executor.** It gets exactly eleven application tools.
-A startup assertion compares the runtime's exposed schema list against that
-closed set and refuses to start on any difference, so a stray `python_exec`
-cannot reach the model even if a dependency adds it. In a group chat, a model
-with a shell is not a feature; a model with `send_message` is the point.
+Startup compares the Runtime schemas with the application's explicit tool catalog.
+Optional tools appear when their services are configured, and workspace code runs
+in the separate Docker container.
 
 ## Something not working?
 

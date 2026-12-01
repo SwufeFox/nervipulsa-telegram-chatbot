@@ -21,16 +21,21 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
+import shutil
 import signal
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import logwatch
-from .agent import NervipulsaAgent, ScriptedAgent
+from .agent import NervipulsaAgent, ScriptedAgent, build_backend
 from .bot import GroupAgent
+from .capabilities import ChatCapabilities
 from .console import Console
 from .config import AppConfig, load_config, load_profile, load_system_prompt
 from .store import Store
@@ -76,7 +81,7 @@ def build_agent_factory(config: AppConfig, system_prompt: str, *, offline: bool 
         if offline:
             return ScriptedAgent(_offline_responder)
         return NervipulsaAgent(
-            settings=settings,
+            settings=replace(settings, model=spec.model) if getattr(spec, "model", None) else settings,
             workspace=spec.workspace,
             system_prompt=system_prompt,
             timeout=config.request_timeout,
@@ -89,6 +94,8 @@ def build_agent_factory(config: AppConfig, system_prompt: str, *, offline: bool 
             restore=getattr(spec, "restore", False),
             vision_resolver=getattr(spec, "vision_resolver", None),
             vision_observation_check=getattr(spec, "vision_observation_check", None),
+            vision_options=getattr(spec, "vision_options", None),
+            compaction_model=config.compaction_model,
         )
 
     return factory
@@ -118,9 +125,33 @@ def describe_profile(config: AppConfig) -> str:
     return " + ".join(path for _label, path in profile_files(config))
 
 
+def _feature_problems(config: AppConfig) -> list[str]:
+    from .semantic import OpenAIEmbeddings
+
+    problems = []
+    try:
+        ZoneInfo(config.reminder_timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        problems.append("reminder_timezone must be a known IANA timezone")
+    if config.embedding_model or config.embedding_endpoint:
+        try:
+            OpenAIEmbeddings(config.embedding_endpoint, model=config.embedding_model,
+                             api_key=config.embedding_api_key, timeout=15)
+        except ValueError as exc:
+            problems.append(f"invalid embeddings configuration ({exc})")
+    if config.media_ffmpeg and shutil.which(config.media_ffmpeg) is None:
+        problems.append("media_ffmpeg was configured but the executable was not found")
+    if config.workspace_image and shutil.which("docker") is None:
+        problems.append("workspace_image requires the Docker CLI")
+    if config.classifier_model and (not math.isfinite(config.proactive_min_confidence)
+                                    or not 0 <= config.proactive_min_confidence <= 1):
+        problems.append("proactive_min_confidence must be between 0 and 1 for the classifier")
+    return problems
+
+
 def print_check(config: AppConfig) -> int:
     print(json.dumps({"config": config.describe()}, indent=2, ensure_ascii=False))
-    problems = []
+    problems = _feature_problems(config)
     # A key nobody consumes is a file that lies about its own configuration.
     # Report it rather than let it silently do nothing.
     for key in config.unknown_keys:
@@ -273,10 +304,27 @@ async def run_live(config: AppConfig, system_prompt: str, *,
         print("TELEGRAM_ALLOWED_CHAT_IDS is required; refusing to run open", file=sys.stderr)
         return 2
 
+    problems = _feature_problems(config)
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return 2
+
     store = Store(config.db_path)
     bot_api = create_telegram_bot(config.telegram_token)
     transport = PythonTelegramBotTransport(bot_api)
     client = TelegramClient(transport, dry_run=config.dry_run)
+    backend = None
+    if config.classifier_model or config.search_api_key:
+        backend = build_backend(replace(build_settings(config), model=""),
+                                timeout=min(config.request_timeout, 40))
+    capabilities = ChatCapabilities(config, store, client, backend)
+    if capabilities.workspace is not None:
+        workspace_check = await capabilities.workspace.preflight()
+        if not workspace_check.get("ok"):
+            print(f"workspace preflight failed ({workspace_check.get('error', 'unavailable')})", file=sys.stderr)
+            store.close()
+            return 2
 
     me: dict[str, Any] = {}
     try:
@@ -324,6 +372,7 @@ async def run_live(config: AppConfig, system_prompt: str, *,
             max_messages=config.max_turn_messages,
         ),
         bot_user_id=bot_user_id if isinstance(bot_user_id, int) else None,
+        capabilities=capabilities,
     )
     bot.stats.telegram_privacy_restricted = privacy_restricted
     await bot.start()
