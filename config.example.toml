@@ -72,6 +72,8 @@ request_timeout = 900.0
 # allowed_models = ["other-chat-model"]
 
 [features]
+# Let allowed admin DMs query captured messages in allowed groups. Env: BOT_CROSS_CHAT_HISTORY
+cross_chat_history = false
 # The schedule's local timezone for five-field cron expressions.
 reminder_timezone = "UTC"
 # Set both to enable semantic history. BOT_EMBEDDING_API_KEY is environment-only.
@@ -102,3 +104,5 @@ introduction_path = "app/prompts/introduction.md"
 
 [logging]
 level = "INFO"
+# Terminal panel only. Env: BOT_PANEL_LOG_MODE
+panel_log_mode = "summary"  # summary, detail, or warnings

@@ -231,6 +231,8 @@ class GroupAgent:
         self.autonomy: AutonomousLoop | None = None
         self.legacy_policy = legacy_policy
         self.capabilities = None if legacy_policy else capabilities or ChatCapabilities(config, store, client)
+        if self.capabilities is not None:
+            self.capabilities.chat_titles = self.chat_titles
         if autonomy is None and not legacy_policy:
             self.autonomy = AutonomousLoop(
                 store=self.store,
@@ -619,7 +621,7 @@ class GroupAgent:
             "stored %s message_id=%s sender=%s kind=%s%s",
             logwatch.scope(inbound.chat_id, inbound.topic_id, inbound.chat_type),
             inbound.message_id, inbound.sender_label, inbound.media_kind or "text",
-            f' text="{preview}"' if preview else "")
+            f' text="{preview}"' if preview else "", extra={"panel_event": "detail"})
         if after_commit is None:
             stored_log()
         else:
@@ -768,14 +770,14 @@ class GroupAgent:
         generation, _ = self.store.scope_session(chat_id, topic_id)
         return f"tg_{scope}_{generation}" if generation else f"tg_{scope}"
 
-    def _tool_catalog_for(self) -> Any:
+    def _tool_catalog_for(self, chat_id: int) -> Any:
         """One catalog per agent; the handler is rebound per workflow."""
         if self.autonomy is None:
             return None
         from .autonomous_tools import AutonomousToolCatalog
 
         capabilities = self.capabilities
-        return AutonomousToolCatalog(features=capabilities.tool_names if capabilities else (),
+        return AutonomousToolCatalog(features=capabilities.tool_names_for(chat_id) if capabilities else (),
                                      semantic_history=bool(capabilities and capabilities.semantic))
 
     def _response_hook_for(self, chat_id: int, topic_id: int | None) -> Any:
@@ -803,7 +805,8 @@ class GroupAgent:
         )
         log.info("autonomous send chat_id=%s topic_id=%s status=%s dry_run=%s error_category=%s",
                  chat_id, topic_id, outcome.status.value, self.client.dry_run,
-                 safe_error_category(getattr(outcome, "error_category", None)))
+                 safe_error_category(getattr(outcome, "error_category", None)),
+                 extra={"panel_event": "detail"})
         return outcome
 
     async def _send_content(self, *, chat_id: int, **arguments: Any) -> SendOutcome:
@@ -1265,7 +1268,7 @@ class GroupAgent:
             chat_id=chat_id,
             workspace=Path(self.config.workspace) / suffix,
             system_prompt=self.system_prompt,
-            tool_catalog=self._tool_catalog_for(),
+            tool_catalog=self._tool_catalog_for(chat_id),
             response_commit_hook=self._response_hook_for(chat_id, topic_id),
             session_id=self._session_id_for(chat_id, topic_id),
             restore=self.autonomy is not None,

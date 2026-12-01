@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+PANEL_LOG_MODES = ("summary", "detail", "warnings")
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
@@ -163,6 +165,7 @@ class AppConfig:
     media_ffmpeg: str = ""
     media_hybrid: bool = False
     workspace_image: str = ""
+    cross_chat_history: bool = False
 
     # -- diagnostics -------------------------------------------------------
     log_level: str = "INFO"
@@ -172,6 +175,7 @@ class AppConfig:
     log_summary_chars: int = 0
     # How often the periodic status block is printed, in seconds. 0 disables it.
     log_status_seconds: float = 60.0
+    panel_log_mode: str = "summary"
     # Offer the interactive console when running in a real terminal. Set false
     # to keep a live run log-only without passing --no-console every time.
     console_enabled: bool = True
@@ -214,6 +218,7 @@ class AppConfig:
             "max_actions_per_hour": self.max_actions_per_hour,
             "min_action_interval_seconds": self.min_action_interval_seconds,
             "log_summary_chars": self.log_summary_chars,
+            "panel_log_mode": self.panel_log_mode,
             "log_status_seconds": self.log_status_seconds,
             "console_enabled": self.console_enabled,
             "proactive_min_interval_seconds": self.proactive_min_interval_seconds,
@@ -237,6 +242,7 @@ class AppConfig:
             "media_ffmpeg": self.media_ffmpeg or "(disabled)",
             "media_hybrid": self.media_hybrid,
             "workspace_image": self.workspace_image or "(disabled)",
+            "cross_chat_history": self.cross_chat_history,
         }
 
 
@@ -263,6 +269,7 @@ def load_config(
         "db_path", "provider", "base_url", "model", "context_limit",
         "request_timeout", "soul_path", "introduction_path", "system_prompt_path",
         "log_level", "max_output_tokens", "log_summary_chars", "log_status_seconds",
+        "panel_log_mode",
         # Autonomous scheduling and its resource limits. These are the knobs
         # an operator actually needs to tune cost and disturbance, so they
         # must be readable from the file rather than only from Python.
@@ -283,6 +290,7 @@ def load_config(
     for key in bool_keys:
         if key in file_data:
             setattr(config, key, bool(file_data[key]))
+    config.cross_chat_history = file_data.get("cross_chat_history") is True
 
     for key in list_keys:
         if key in file_data and isinstance(file_data[key], list):
@@ -300,7 +308,8 @@ def load_config(
         ))
 
     config.unknown_keys = tuple(
-        sorted(set(file_data) - set(scalar_keys) - set(bool_keys) - set(list_keys) - {"allowed_models"})
+        sorted(set(file_data) - set(scalar_keys) - set(bool_keys) - set(list_keys)
+               - {"allowed_models", "cross_chat_history"})
     )
 
     # Environment overrides.
@@ -348,6 +357,9 @@ def load_config(
     config.compaction_model = env.get("BOT_COMPACTION_MODEL", config.compaction_model)
     config.workspace_image = env.get("BOT_WORKSPACE_IMAGE", config.workspace_image)
     config.media_ffmpeg = env.get("BOT_MEDIA_FFMPEG", config.media_ffmpeg)
+    if "BOT_CROSS_CHAT_HISTORY" in env:
+        config.cross_chat_history = env["BOT_CROSS_CHAT_HISTORY"].strip().lower() in {"1", "true", "yes", "on"}
+    config.panel_log_mode = env.get("BOT_PANEL_LOG_MODE", config.panel_log_mode).strip().lower()
 
     root = Path(config.workspace) if config.workspace else _default_workspace(env)
     config.workspace = str(root)

@@ -125,12 +125,7 @@ def status_snapshot(store: Any, *, now: float | None = None,
             "age": max(0.0, moment - float(row["created_at"])),
         }
 
-    activations: dict[int, int] = {}
-    for row in store._query(
-        "SELECT chat_id, COUNT(*) AS n FROM workflows WHERE created_at >= ?"
-        " GROUP BY chat_id", (since,)
-    ):
-        activations[int(row["chat_id"])] = int(row["n"])
+    activations = store.activation_counts_since(since)
 
     # Delivery budget is spent by outcome time, matching `claim_action`.
     delivered: dict[int, int] = {}
@@ -221,8 +216,7 @@ def status_lines(snapshot: Mapping[str, Any], *,
     header = (
         f"status: pending={totals['pending']} running={totals['running']} "
         f"pending_actions={totals['pending_actions']} "
-        f"activations={totals['activations']}/{limits.get('max_activations_per_hour', '?')} "
-        f"delivered={totals['delivered']}/{limits.get('max_actions_per_hour', '?')}"
+        f"activations={totals['activations']} delivered={totals['delivered']}"
     )
     lines = [header]
     for entry in snapshot["scopes"]:
@@ -237,8 +231,8 @@ def status_lines(snapshot: Mapping[str, Any], *,
         if entry["pending_actions"]:
             parts.append(f"unsent={entry['pending_actions']}"
                          f"(oldest {_age(entry['oldest_action_age'])})")
-        parts.append(f"activations={entry['activations']}")
-        parts.append(f"delivered={entry['delivered']}")
+        parts.append(f"activations={entry['activations']}/{limits.get('max_activations_per_hour', '?')}")
+        parts.append(f"delivered={entry['delivered']}/{limits.get('max_actions_per_hour', '?')}")
         running = entry["running"]
         if running:
             first, last = running["sequences"]

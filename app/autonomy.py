@@ -628,7 +628,8 @@ class AutonomousLoop:
                         "observations=%s seq=%s-%s retry_seconds=%s",
                         _label(self.chat_kinds, chat_id, topic_id), budget, len(rows),
                         rows[0]["sequence"], rows[-1]["sequence"],
-                        self._budget_retry_delay())
+                        self._budget_retry_delay(),
+                        extra={"panel_event": "budget", "panel_outcome": budget})
             return WorkflowResult(
                 workflow_id="", state="deferred", outcome=budget,
                 detail={"reason": budget, "pending": len(rows)},
@@ -688,7 +689,7 @@ class AutonomousLoop:
                  "observations=%s seq=%s-%s oldest_lag=%.0fs backlog_after=%s",
                  _label(self.chat_kinds, chat_id, topic_id), workflow_id, episode_id,
                  continuation, len(observations), observations[0].sequence,
-                 observations[-1].sequence, lag, remaining)
+                 observations[-1].sequence, lag, remaining, extra={"panel_event": "detail"})
 
         if self.capabilities is not None:
             reason = await self.capabilities.skip_reason(observations, continuation=continuation)
@@ -696,14 +697,19 @@ class AutonomousLoop:
                 detail = {"observations": [observation.sequence for observation in observations], "reason": reason}
                 self.store.close_workflow(workflow_id, "completed", outcome=reason, detail=detail)
                 self._settle_episode(chat_id, topic_id, episode_id, outcome=reason)
+                log.info("batch skipped %s workflow=%s observations=%s reason=%s",
+                         _label(self.chat_kinds, chat_id, topic_id), workflow_id, len(observations), reason,
+                         extra={"panel_event": "skipped", "panel_outcome": reason,
+                                "panel_count": len(observations)})
                 if self.store.pending_observations(chat_id, topic_id, limit=1):
                     self.note_activity(chat_id, topic_id)
                 return WorkflowResult(workflow_id, "completed", reason, detail=detail, episode_id=episode_id)
 
         agent = await self._agent_for(chat_id, topic_id)
         if agent is None:
-            log.info("activation ended %s workflow=%s outcome=no_agent",
-                 _label(self.chat_kinds, chat_id, topic_id), workflow_id)
+            log.warning("activation ended %s workflow=%s outcome=no_agent",
+                        _label(self.chat_kinds, chat_id, topic_id), workflow_id,
+                        extra={"panel_event": "decision", "panel_outcome": "no_agent"})
             self.store.close_workflow(workflow_id, "failed", outcome="no_agent")
             self._requeue_after_failure(chat_id, topic_id)
             return WorkflowResult(workflow_id, "failed", "no_agent")
@@ -728,7 +734,8 @@ class AutonomousLoop:
         )
         started = time.monotonic()
         log.info("agent call started %s workflow=%s",
-                 _label(self.chat_kinds, chat_id, topic_id), workflow_id)
+                 _label(self.chat_kinds, chat_id, topic_id), workflow_id,
+                 extra={"panel_event": "model", "panel_count": len(observations)})
         activations: list[dict[str, Any]] = []
 
         async def consult(payload: dict[str, Any]) -> Any:
@@ -784,11 +791,12 @@ class AutonomousLoop:
                 result = await consult(followup)
                 status = getattr(result, "status", "error")
         except Exception as exc:
-            log.info("agent call ended %s workflow=%s outcome=agent_error error_type=%s "
-                     "elapsed_ms=%.1f pending_actions=%s waits=%s",
-                     _label(self.chat_kinds, chat_id, topic_id), workflow_id,
-                     type(exc).__name__, (time.monotonic() - started) * 1000,
-                     *self._pending_counts(chat_id, topic_id))
+            log.warning("agent call ended %s workflow=%s outcome=agent_error error_type=%s "
+                        "elapsed_ms=%.1f pending_actions=%s waits=%s",
+                        _label(self.chat_kinds, chat_id, topic_id), workflow_id,
+                        type(exc).__name__, (time.monotonic() - started) * 1000,
+                        *self._pending_counts(chat_id, topic_id),
+                        extra={"panel_event": "decision", "panel_outcome": "agent_error"})
             self.store.close_workflow(
                 workflow_id, "failed", outcome="agent_error",
                 detail={"error": str(exc)[:500], "activations": activations},
@@ -796,11 +804,12 @@ class AutonomousLoop:
             self._requeue_after_failure(chat_id, topic_id)
             return WorkflowResult(workflow_id, "failed", "agent_error")
         if status in {"error", "timeout", "rejected", "paused"}:
-            log.info("agent call ended %s workflow=%s outcome=model_activation_failed "
-                 "activation_status=%s elapsed_ms=%.1f pending_actions=%s waits=%s",
-                 _label(self.chat_kinds, chat_id, topic_id), workflow_id, status,
-                 (time.monotonic() - started) * 1000,
-                 *self._pending_counts(chat_id, topic_id))
+            log.warning("agent call ended %s workflow=%s outcome=model_activation_failed "
+                        "activation_status=%s elapsed_ms=%.1f pending_actions=%s waits=%s",
+                        _label(self.chat_kinds, chat_id, topic_id), workflow_id, status,
+                        (time.monotonic() - started) * 1000,
+                        *self._pending_counts(chat_id, topic_id),
+                        extra={"panel_event": "model_failed", "panel_outcome": status})
             # A provider failure is not the agent choosing silence.
             self.store.close_workflow(
                 workflow_id, "failed", outcome="model_activation_failed",
@@ -857,7 +866,10 @@ class AutonomousLoop:
                  "pending_actions=%s waits=%s",
                  _label(self.chat_kinds, chat_id, topic_id), workflow_id, logged_outcome,
                  (time.monotonic() - started) * 1000,
-                 *self._pending_counts(chat_id, topic_id))
+                 *self._pending_counts(chat_id, topic_id),
+                 extra={"panel_event": "decision", "panel_outcome": (
+                     "speak" if handler.actions and logged_outcome == "silent" else logged_outcome
+                 )})
         if handler.actions:
             self.actions_staged += len(handler.actions)
         if outcome in {"silent", "no_action"} and not handler.actions:
@@ -1044,14 +1056,15 @@ class AutonomousLoop:
             if verdict == "throttled":
                 if action_id not in self._throttled_actions:
                     log.info("action throttled %s action_id=%s",
-                             _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]), action_id)
+                             _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]), action_id,
+                             extra={"panel_event": "throttled"})
                     self._throttled_actions.add(action_id)
                 continue
             self._throttled_actions.discard(action_id)
             logged_verdict = verdict if verdict in {"claimed", "stale", "expired"} else "other"
             log.info("action claim %s action_id=%s outcome=%s",
                      _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]),
-                     action_id, logged_verdict)
+                     action_id, logged_verdict, extra={"panel_event": "detail"})
             if verdict == "stale":
                 # Same-topic information arrived that this intent never saw.
                 # Give the agent another look instead of sending stale text.
@@ -1059,7 +1072,7 @@ class AutonomousLoop:
                                          error="needs_refresh: unobserved events")
                 log.info("action dropped %s action_id=%s reason=conversation_moved_on",
                          _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]),
-                         action_id)
+                         action_id, extra={"panel_event": "detail"})
                 self._report_result(row, action_id, "cancelled",
                                     "the conversation moved on before this was sent")
                 self.note_activity(int(row["chat_id"]), row["topic_id"])
@@ -1069,7 +1082,7 @@ class AutonomousLoop:
                 # the agent must not go on believing she said it.
                 log.info("action expired %s action_id=%s reason=too_late",
                          _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]),
-                         action_id)
+                         action_id, extra={"panel_event": "detail"})
                 self._report_result(row, action_id, "cancelled",
                                     "waited too long to send; dropped as stale")
                 continue
@@ -1089,7 +1102,7 @@ class AutonomousLoop:
                 # Unknown, not failed: the request may have reached Telegram.
                 log.info("action delivery %s action_id=%s outcome=unknown error_type=%s",
                          _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]),
-                         action_id, type(exc).__name__)
+                         action_id, type(exc).__name__, extra={"panel_event": "detail"})
                 detail = str(exc)[:500]
                 self.store.finish_action(action_id, "unknown", error=detail)
                 self._report_result(row, action_id, "unknown", detail)
@@ -1099,13 +1112,19 @@ class AutonomousLoop:
             error = getattr(outcome, "error", None)
             log.info("action delivery %s action_id=%s outcome=%s",
                      _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]),
-                     action_id, name if name in ("sent", "unknown") else "failed")
+                     action_id, name if name in ("sent", "unknown") else "failed",
+                     extra={"panel_event": "detail"})
             if name == "sent":
                 self.actions_sent += 1
                 telegram_id = getattr(outcome, "telegram_message_id", None)
                 self.store.finish_action(action_id, "sent",
                                          telegram_message_id=telegram_id,
                                          sender_label=self.bot_name, sender_id=self.bot_user_id)
+                simulated = (self.capabilities is not None and self.capabilities.config.dry_run
+                             or telegram_id is not None and telegram_id < 0)
+                log.info("action sent %s action_id=%s",
+                         _label(self.chat_kinds, int(row["chat_id"]), row["topic_id"]), action_id,
+                         extra={"panel_event": "delivery", "panel_outcome": "simulated" if simulated else "sent"})
                 self._report_result(row, action_id, "sent", None)
                 # Delivery closes only the linked commitment in finish_action;
                 # settle the aggregate episode after that transaction commits.
@@ -1154,7 +1173,8 @@ class AutonomousLoop:
             return
         if self.store.close_episode(episode_id, reason=outcome):
             log.info("episode closed %s episode=%s reason=%s",
-                     _label(self.chat_kinds, chat_id, topic_id), episode_id, outcome)
+                     _label(self.chat_kinds, chat_id, topic_id), episode_id, outcome,
+                     extra={"panel_event": "detail"})
 
     def _settle_delivered_intent(self, action_id: str) -> None:
         """Settle aggregate work after the delivery transaction closes its goal."""
@@ -1238,7 +1258,8 @@ class AutonomousLoop:
                       action_id, type(exc).__name__)
             return
         log.warning("action result %s action_id=%s status=%s",
-                    _label(self.chat_kinds, chat_id, topic_id), action_id, status)
+                    _label(self.chat_kinds, chat_id, topic_id), action_id, status,
+                    extra={"panel_event": "delivery", "panel_outcome": status})
         self.note_activity(chat_id, topic_id)
 
 
@@ -1292,7 +1313,7 @@ class _ActionHandler:
             return self._memory_mutation(name, arguments, activation, call)
         if name in {"recall_memories", "read_history"}:
             return await self._read_memory(name, arguments)
-        if self._loop.capabilities is not None and name in self._loop.capabilities.tool_names:
+        if self._loop.capabilities is not None and name in self._loop.capabilities.tool_names_for(self.chat_id):
             return await self._feature_tool(name, arguments, activation, call)
         return ({"status": "rejected", "reason": "unknown_tool",
                  "executed": False}, "rejected")

@@ -40,7 +40,7 @@ def record_message(store, message_id, topic_id, text):
 
 
 @pytest.mark.parametrize("columns", [74, 112])
-def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, store, transport):
+def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, store, transport, caplog):
     chat = fixtures.TEST_CHAT
     config.dry_run = True
     with store.batch():
@@ -160,8 +160,33 @@ def test_panel_switches_scope_and_pauses_and_confirms_stop(columns, config, stor
                 logger = logging.getLogger(__name__)
                 logger.warning("sibling event %s", logwatch.scope(chat, fixtures.TOPIC_A))
                 logger.warning("selected event chat_id=%s topic_id=%s", chat, fixtures.TOPIC_B)
+                with caplog.at_level(logging.INFO):
+                    logger.info("batch activated %s workflow=wf_diagnostics", logwatch.scope(chat, fixtures.TOPIC_B),
+                                extra={"panel_event": "detail"})
+                    logger.info("batch skipped %s reason=proactive_disabled", logwatch.scope(chat, fixtures.TOPIC_B),
+                                extra={"panel_event": "skipped", "panel_count": 1,
+                                       "panel_outcome": "proactive_disabled"})
                 pipe.send_text("6")
-                assert "sibling event" not in await visible("selected event")
+                concise = await visible("selected event", "1 条记录已收录")
+                assert "sibling event" not in concise and "wf_diagnostics" not in concise
+                pipe.send_text("f")
+                await visible("详细 [f]", "wf_diagnostics")
+                pipe.send_text("f")
+                warnings = await visible("仅异常 [f]", "selected event")
+                assert "1 条记录已收录" not in warnings
+
+                pipe.send_text("7")
+                await visible("本次运行", "群聊主动参与   关", "私聊查群消息   关")
+                pipe.send_text("\r")
+                await visible("群聊主动参与   开", "群聊主动参与已开启")
+                assert config.proactive_enabled is True
+                pipe.send_text("\x1b[B\r")
+                await visible("私聊查群消息   开", "私聊查群消息已开启")
+                assert config.cross_chat_history is True
+                pipe.send_text("\x1b[B\r")
+                await visible("日志显示       简明")
+                pipe.send_text("6")
+                await visible("简明 [f]", "1 条记录已收录")
 
                 pipe.send_text("q")
                 await visible("停止 Bot？")

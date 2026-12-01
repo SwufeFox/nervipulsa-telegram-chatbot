@@ -6,6 +6,8 @@ import json
 from contextlib import closing
 from dataclasses import replace
 
+import pytest
+
 from nervipulsa.config import Settings
 from nervipulsa.ports import ModelResponse, ToolCall
 from nervipulsa.providers import ScriptedBackend
@@ -174,7 +176,7 @@ def test_reminder_wakes_after_restart_and_pages_scoped_history(config, clock, tm
 
 def test_live_admin_commands_and_proactive_switch_are_scope_aware(config, clock, tmp_path):
     config = replace(config, proactive_enabled=True, allowed_models=("OtherModel",),
-                     idle_seconds=0, min_action_interval_seconds=0)
+                     idle_seconds=0, min_action_interval_seconds=0, max_activations_per_hour=1)
     transport = FakeTransport()
 
     async def scenario():
@@ -194,10 +196,10 @@ def test_live_admin_commands_and_proactive_switch_are_scope_aware(config, clock,
                 generation, model = store.scope_session(*scope)
                 assert generation and model == "OtherModel"
                 assert store.scope_session(*other_scope) == (None, None)
-                await ingest(bot, transport, [message(406, "@alma_bot read this")])
+                await ingest(bot, transport, [message(406, "/proactive on"), message(407, "New group discussion")])
                 await bot.autonomous_step(force=True)
                 assert backend.requests[-1].model == "OtherModel"
-                assert [event["payload"]["message_id"] for event in observation(backend.requests[-1])["observations"]] == [406]
+                assert [event["payload"]["message_id"] for event in observation(backend.requests[-1])["observations"]] == [407]
                 assert len(transport.sends) == 2
             finally:
                 await bot.stop()
@@ -237,6 +239,77 @@ def test_private_message_reaches_model_after_restart_with_proactive_off(config, 
                 assert [(send["chat_id"], send["text"]) for send in transport.sends] == [
                     (chat_id, "I'm here.")
                 ]
+            finally:
+                await bot.stop()
+
+    asyncio.run(scenario())
+
+
+def test_operator_dm_reads_group_evidence_across_topics(config, clock, tmp_path):
+    group = fixtures.TEST_CHAT
+    retired = fixtures.OTHER_CHAT
+    config = replace(config, allowed_chat_ids=(group, retired, fixtures.ALICE, fixtures.BOB),
+                     proactive_enabled=False, cross_chat_history=True, idle_seconds=0)
+    transport = FakeTransport()
+    dm = message(470, "Who has spoken in the group?", chat_id=fixtures.ALICE, topic=None)
+    dm["message"]["chat"] = {"id": fixtures.ALICE, "type": "private"}
+
+    def respond(request):
+        payload = observation(request)
+        assert payload["chat_id"] == fixtures.ALICE
+        if payload["kind"] == "group_observations":
+            return tool("read_group_history", view="participants")
+        result, = payload["memory_tool_results"]
+        assert [(person["chat_id"], person["topic_id"], person["sender_label"])
+                for person in result["participants"]] == [
+                    (group, fixtures.TOPIC_B, "bob"), (group, fixtures.TOPIC_A, "alice"),
+                ]
+        return tool("send_message", "reply", text="Alice and Bob have posted recently.")
+
+    async def scenario():
+        with closing(Store(tmp_path / "db", clock=clock)) as store:
+            bot, _ = build(config, store, clock, transport, respond)
+            await bot.start()
+            try:
+                await ingest(bot, transport, [
+                    message(461, "orchid planning"), message(462, "orchid update", sender=fixtures.BOB, topic=fixtures.TOPIC_B),
+                    message(463, "automated post", sender=fixtures.CAROL, is_bot=True),
+                    message(464, "retired group message", chat_id=retired, sender=fixtures.CAROL),
+                    message(465, "other DM", chat_id=fixtures.BOB, topic=None), dm,
+                    message(471, "fresh group message outside the DM snapshot", sender=fixtures.CAROL),
+                ])
+                config.allowed_chat_ids = (group, fixtures.ALICE, fixtures.BOB)
+                assert bot.autonomy is not None
+                await bot.autonomy.activate(fixtures.ALICE, None)
+                assert [(send["chat_id"], send["text"]) for send in transport.sends] == [
+                    (fixtures.ALICE, "Alice and Bob have posted recently.")
+                ]
+                caps = bot.capabilities
+                assert caps is not None
+                for origin in (group, fixtures.BOB):
+                    assert "read_group_history" not in caps.tool_names_for(origin)
+                    with pytest.raises(ValueError, match="cross_chat_forbidden"):
+                        await caps.read_tool("read_group_history", {}, chat_id=origin,
+                                             topic_id=None, observed_through=100)
+                with pytest.raises(ValueError, match="source_chat_not_allowed"):
+                    await caps.read_tool("read_group_history", {"chat_id": retired}, chat_id=fixtures.ALICE,
+                                         topic_id=None, observed_through=100)
+
+                async def history(arguments):
+                    return await caps.read_tool("read_group_history", arguments, chat_id=fixtures.ALICE,
+                                                topic_id=None, observed_through=100)
+
+                latest = await history({"query": "orchid", "limit": 1})
+                assert latest["history"][0]["payload"]["message_id"] == 462
+                earlier = await history({"query": "orchid", "before_sequence": latest["next_before_sequence"]})
+                assert [(entry["topic_id"], entry["payload"]["text"]) for entry in earlier["history"]] == [
+                    (fixtures.TOPIC_A, "orchid planning")
+                ]
+                one_topic = await history({"chat_id": group, "topic_id": fixtures.TOPIC_B, "query": "orchid"})
+                assert [entry["payload"]["message_id"] for entry in one_topic["history"]] == [462]
+                config.cross_chat_history = False
+                with pytest.raises(ValueError, match="cross_chat_history_disabled"):
+                    await history({})
             finally:
                 await bot.stop()
 

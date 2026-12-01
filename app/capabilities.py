@@ -14,11 +14,13 @@ from nervipulsa.ports import ModelBackend, ModelRequest
 from .config import AppConfig
 from .external import ExternalToolError, ParticipationClassifier, ParticipationClassifierError, WebSearch
 from .jobs import Jobs
+from .memory import bounded_history
 from .reminders import ReminderError, Reminders
 from .semantic import OpenAIEmbeddings, SemanticIndex
 from .workspace import MAX_FILE_BYTES, Workspace
 
 log = logging.getLogger(__name__)
+_PARTICIPANT_SAMPLE = 200
 
 LOCAL_TOOLS = frozenset({"schedule_reminder", "list_reminders", "cancel_reminder",
                          "start_research", "run_workspace", "list_jobs", "cancel_job"})
@@ -31,6 +33,7 @@ class ChatCapabilities:
         self.store = store
         self.client = client
         self.backend = backend
+        self.chat_titles: dict[int, str] = {}
         self.reminders = Reminders(store, config.reminder_timezone)
         self.workspace = Workspace(Path(config.workspace) / "tool-workspaces", config.workspace_image) if config.workspace_image else None
         self.web = WebSearch(config.search_api_key) if config.search_api_key else None
@@ -48,9 +51,10 @@ class ChatCapabilities:
         self._index_task: asyncio.Task[None] | None = None
         self._next_index = 0.0
 
-    @property
-    def tool_names(self) -> tuple[str, ...]:
+    def tool_names_for(self, chat_id: int) -> tuple[str, ...]:
         names = ["schedule_reminder", "list_reminders", "cancel_reminder"]
+        if self._is_operator_dm(chat_id):
+            names.append("read_group_history")
         if self.web:
             names.extend(("web_search", "web_fetch"))
             if self.backend:
@@ -146,8 +150,63 @@ class ChatCapabilities:
             return {"job": job, "recorded": True}
         raise ValueError("unknown_tool")
 
+    def _is_operator_dm(self, chat_id: int) -> bool:
+        return chat_id > 0 and self.config.allows_chat(chat_id) and self.config.is_admin(chat_id)
+
+    def _read_group_history(self, chat_id: int, arguments: dict[str, Any],
+                            observed_through: int) -> dict[str, Any]:
+        if not self._is_operator_dm(chat_id):
+            raise ValueError("cross_chat_forbidden")
+        if not self.config.cross_chat_history:
+            raise ValueError("cross_chat_history_disabled")
+        groups = tuple(dict.fromkeys(source for source in self.config.allowed_chat_ids if source < 0))
+        target = arguments.get("chat_id")
+        if target is not None:
+            if target not in groups:
+                raise ValueError("source_chat_not_allowed")
+            groups = (target,)
+
+        people = arguments.get("view") == "participants"
+        limit = arguments.get("limit", 5)
+        sample = _PARTICIPANT_SAMPLE if people else limit
+        rows = self.store.group_history(
+            groups, observed_through=observed_through, topic_id=arguments.get("topic_id"),
+            before_sequence=arguments.get("before_sequence"), query=arguments.get("query"),
+            human_only=people, limit=sample + 1,
+        )
+
+        def source_of(row: Any) -> dict[str, Any]:
+            return {"chat_id": row["chat_id"], "topic_id": row["topic_id"],
+                    "chat_title": self.chat_titles.get(row["chat_id"], "")[:128],
+                    "sequence": row["sequence"], "received_at": row["received_at"]}
+
+        if people:
+            participants = {}
+            for row in rows[:sample]:
+                key = row["chat_id"], row["sender_id"]
+                if key not in participants:
+                    participants[key] = {**source_of(row), "message_id": row["message_id"],
+                                         "sender_id": row["sender_id"], "sender_label": row["sender_label"]}
+                if len(participants) > limit:
+                    break
+            return {"participants": list(participants.values())[:limit],
+                    "truncated": len(rows) > sample or len(participants) > limit,
+                    "note": "Recent observed human senders only. This is not a group member list."}
+
+        history, clipped = bounded_history([
+            {**source_of(row), "type": row["kind"], "payload": {
+                key: row[key] for key in ("message_id", "sender_id", "sender_label", "is_bot", "text")
+            }} for row in reversed(rows[:limit])
+        ])
+        truncated = clipped or len(rows) > limit
+        return {"history": history, "truncated": truncated,
+                **({"next_before_sequence": history[0]["sequence"]} if truncated and history else {}),
+                "note": "Only messages captured by this bot are searchable. An empty result leaves the answer unknown."}
+
     async def read_tool(self, name: str, arguments: dict[str, Any], *, chat_id: int,
                         topic_id: int | None, observed_through: int) -> dict[str, Any]:
+        if name == "read_group_history":
+            return self._read_group_history(chat_id, arguments, observed_through)
         try:
             if self.web is not None:
                 if name == "web_search":

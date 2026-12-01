@@ -31,6 +31,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import TextArea
 
 from . import logwatch
+from .config import PANEL_LOG_MODES
 from .console import parse_scope
 from .memory import MAX_RECALL_RESULTS
 
@@ -42,9 +43,11 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 _PAGE_TITLES = {
     "Overview": "总览", "Inbox": "收件", "Outbox": "发送",
-    "Work": "待办", "Memory": "记忆", "Logs": "日志",
+    "Work": "待办", "Memory": "记忆", "Logs": "日志", "Settings": "设置",
 }
 _PAGES = tuple(_PAGE_TITLES)
+_LOCAL_PAGES = {"Logs", "Settings", "Help"}
+_LOG_MODES = dict(zip(PANEL_LOG_MODES, ("简明", "详细", "仅异常")))
 _SEND_FILTERS = (
     ("全部", ()),
     ("待发及发送中", ("pending", "sending")),
@@ -60,6 +63,9 @@ _DECISIONS = {
     "undecided": "模型没有给出明确决定", "agent_error": "处理消息时出错",
     "no_agent": "无法启动模型会话", "interrupted_by_restart": "本轮在 Bot 重启时中断",
     "model_activation_failed": "这次模型调用没有完成",
+    "proactive_disabled": "群聊主动参与已关闭",
+    "classifier_declined": "参与筛选跳过了这批群消息",
+    "bot_only_batch": "这批消息都来自机器人",
 }
 _DELIVERY_ERRORS = {
     "needs_refresh: unobserved events": "拟好回复后会话有新进展，原回复已过时。",
@@ -123,6 +129,8 @@ class _LiveStatus:
     poll_error: str | None = None
     poll_failures: int = 0
     telegram_privacy_restricted: bool = False
+    proactive_enabled: bool = True
+    cross_chat_history: bool = False
     chat_titles: dict[int, str] = field(default_factory=dict)
     activation_limit: int | None = None
     queue_status: dict[_Scope, str] = field(default_factory=dict)
@@ -188,10 +196,43 @@ def _wait_status(wait: Mapping[str, Any] | DbRow) -> str:
     return f"等待后续消息或事件{until}"
 
 
+class _LogEntry(NamedTuple):
+    scope: _Scope | None
+    stamp: str
+    level: int
+    levelname: str
+    raw: str
+    concise: str
+
+
+def _concise_log(record: logging.LogRecord, message: str) -> str:
+    event = getattr(record, "panel_event", None)
+    outcome = getattr(record, "panel_outcome", "")
+    if event == "detail":
+        return ""
+    if event == "model":
+        return f"模型开始处理 {record.panel_count} 条记录"
+    if event == "skipped":
+        return f"{record.panel_count} 条记录已收录 · {_DECISIONS.get(outcome, '跳过模型')}"
+    if event == "decision":
+        return _DECISIONS.get(outcome, "本轮处理已结束")
+    if event == "model_failed":
+        return {"timeout": "等待模型超时", "paused": "模型会话已暂停",
+                "rejected": "模型请求被拒绝"}.get(outcome, "模型调用失败")
+    if event == "budget":
+        return f"达到本会话的每小时模型额度 {outcome.removeprefix('activations_per_hour')}，等待重试"
+    if event == "throttled":
+        return "达到发送频率限制，回复待发"
+    if event == "delivery":
+        return {"sent": "已发送", "simulated": "已模拟发送", "failed": "发送失败",
+                "unknown": "Telegram 未确认送达", "cancelled": "已取消过时回复"}.get(outcome, message)
+    return message
+
+
 class _LogBuffer(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
-        self._entries: deque[tuple[_Scope | None, _Line]] = deque(maxlen=250)
+        self._entries: deque[_LogEntry] = deque(maxlen=250)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -201,20 +242,30 @@ class _LogBuffer(logging.Handler):
             if scope is None and (match := _LOG_TOPIC.search(message)):
                 chat_id, topic_id = match.groups()
                 scope = int(chat_id), None if topic_id == "None" else int(topic_id)
-            stamp = time.strftime("%H:%M:%S", time.localtime(record.created))
-            style = "class:warn" if record.levelno >= logging.WARNING else ""
-            self._entries.append((scope, (style, f"{stamp} {record.levelname:<7} {message[:400]}")))
+            self._entries.append(_LogEntry(scope, _stamp(record.created, "%H:%M:%S"), record.levelno,
+                                           record.levelname, message[:400], _concise_log(record, message[:400])))
         except Exception:
             # A malformed record must not break the panel or write to its terminal.
             return
 
-    def lines(self, scope: _Scope | None) -> list[_Line]:
-        self.acquire()
-        try:
-            return [line for source, line in self._entries
-                    if scope is None or source is None or source == scope]
-        finally:
-            self.release()
+    def lines(self, scope: _Scope | None, *, mode: str, titles: Mapping[int, str]) -> list[_Line]:
+        with self.lock:
+            entries = [entry for entry in self._entries
+                       if scope is None or entry.scope is None or entry.scope == scope]
+        rows = []
+        for entry in entries:
+            style = "class:warn" if entry.level >= logging.WARNING else ""
+            if mode == "detail":
+                rows.append((style, f"{entry.stamp} {entry.levelname:<7} {entry.raw}"))
+                continue
+            if not entry.concise or (mode == "warnings" and entry.level < logging.WARNING):
+                continue
+            source = ""
+            if scope is None and entry.scope is not None:
+                name, suffix = _topic_parts(entry.scope, titles)
+                source = _fit(name, 26) + suffix + "  "
+            rows.append((style, f"{entry.stamp}  {source}{entry.concise}"))
+        return rows
 
 
 @contextmanager
@@ -362,6 +413,8 @@ class _PanelViews:
                 rows.append(_Row("检查同一个 Bot 是否还在别处运行，或是否配置了 Webhook。"))
         if stats.telegram_privacy_restricted and (self.watching is None or self.watching[0] < 0):
             rows.append(_Row("Telegram 群组隐私模式已开启，普通群消息可能收不到。", "class:warn"))
+        if not stats.proactive_enabled and (self.watching is None or self.watching[0] < 0):
+            rows.append(_Row("群聊主动参与已关闭，按 7 打开设置。", "class:muted"))
 
         if self.watching is None:
             counts = self.totals
@@ -614,7 +667,7 @@ def _read_view(store: Store, config: AppConfig, view: _View, live: _LiveStatus,
         data = logwatch.status_snapshot(store)
         scopes = {(row["chat_id"], row["topic_id"]): row for row in data["scopes"]}
         snapshot = _Snapshot(data["at"], scopes, data["totals"])
-    if view.page in {"Logs", "Help"} or (view.scope is not None and view.scope not in snapshot.scopes):
+    if view.page in _LOCAL_PAGES or (view.scope is not None and view.scope not in snapshot.scopes):
         return snapshot, None
     return snapshot, _PanelViews(store, config, view, live, snapshot).rows()
 
@@ -627,16 +680,23 @@ class _PanelRuntime:
         self.loop = asyncio.get_running_loop()
         self.stop = stop
 
-    async def _status(self, pending: dict[_Scope, int], *, toggle: bool) -> _LiveStatus:
+    async def _status(self, pending: dict[_Scope, int], *, toggle: str | None) -> _LiveStatus:
         bot = self.bot
         stats = bot.stats
         if toggle and not self.stop.is_set():
-            (bot.resume if stats.paused else bot.pause)()
+            if toggle == "delivery":
+                (bot.resume if stats.paused else bot.pause)()
+            elif toggle == "proactive":
+                bot.set_proactive(not stats.proactive_enabled)
+            elif toggle == "cross_chat_history":
+                bot.config.cross_chat_history = not bot.config.cross_chat_history
         loop = bot.autonomy
         return _LiveStatus(
             paused=stats.paused, last_poll_success=stats.last_poll_success,
             poll_error=stats.poll_error, poll_failures=stats.poll_failures,
             telegram_privacy_restricted=stats.telegram_privacy_restricted,
+            proactive_enabled=stats.proactive_enabled,
+            cross_chat_history=bot.config.cross_chat_history,
             chat_titles=dict(bot.chat_titles),
             activation_limit=loop.max_activations_per_hour if loop else None,
             queue_status={scope: loop.queue_status(*scope, count) for scope, count in pending.items()}
@@ -644,7 +704,7 @@ class _PanelRuntime:
             throttled_actions=loop.throttled_action_ids() if loop else frozenset(),
         )
 
-    async def status(self, pending: dict[_Scope, int], *, toggle: bool = False) -> _LiveStatus:
+    async def status(self, pending: dict[_Scope, int], *, toggle: str | None = None) -> _LiveStatus:
         future = asyncio.run_coroutine_threadsafe(self._status(pending, toggle=toggle), self.loop)
         return await asyncio.wrap_future(future)
 
@@ -672,7 +732,8 @@ class _Panel:
     def __init__(self, runtime: _PanelRuntime, config: AppConfig) -> None:
         self.runtime = runtime
         self.config = config
-        self.live = _LiveStatus()
+        self.live = _LiveStatus(proactive_enabled=config.proactive_enabled is not False,
+                                cross_chat_history=config.cross_chat_history)
         self.watching: _Scope | None = None
         self.logs = _LogBuffer()
         self.page = "Overview"
@@ -686,13 +747,14 @@ class _Panel:
         self.topic_row = 0
         self.content_row = 0
         self.follow_logs = True
+        self.log_mode = config.panel_log_mode
         self.confirm_stop = False
         self.last_refresh = float("-inf")
         self._view_changed = asyncio.Event()
         self._refresh_topics = True
         self._manual_refresh = False
         self._keep: str | None = None
-        self._send_toggle: asyncio.Task[None] | None = None
+        self._setting_task: asyncio.Task[None] | None = None
         self.refresh_error = ""
         self.notice = ""
         self.notice_until = 0.0
@@ -789,11 +851,11 @@ class _Panel:
         return [(style, " " + _fit(status, max(2, self.columns - 1)))]
 
     def _tabs(self) -> StyleAndTextTuples:
-        if self.columns < 51:
+        if self.columns < 8 * len(_PAGES):
             return [self._button(" ‹ ", partial(self._step_page, -1)),
                     ("class:selected", f" {_PAGE_TITLES.get(self.page, '帮助')} "),
                     self._button(" › ", partial(self._step_page, 1)),
-                    ("class:muted", "  1–6 切换")]
+                    ("class:muted", "  1–7 切换")]
         return [self._button(f" {index} {title} ", partial(self._select_page, page),
                              style="class:selected" if page == self.page else "class:tab")
                 for index, (page, title) in enumerate(_PAGE_TITLES.items(), 1)]
@@ -824,14 +886,20 @@ class _Panel:
         return fragments
 
     def _heading(self) -> StyleAndTextTuples:
-        name = _fit(self._topic_name(self.watching), max(10, self._content_width() - 25))
+        if self.page == "Settings":
+            return [("class:accent", " 设置"), ("class:muted", "  本次运行")]
+        reserved = 44 if self.page == "Logs" else 25
+        name = _fit(self._topic_name(self.watching), max(6, self._content_width() - reserved))
         scope_link = self._button(f"  {name}  ▾", self._show_topics, style="class:muted")
         title = _PAGE_TITLES.get(self.page, "帮助")
         if self.detail_key is not None:
             return [self._button(f" ‹ {title} ", self._close_detail), ("", " 详情 "), scope_link]
         following = "  跟随新日志" if self.follow_logs else "  已停止跟随 · End 恢复"
-        return [("class:accent", f" {title}"), scope_link,
-                ("class:muted", following if self.page == "Logs" else "")]
+        heading = [("class:accent", f" {title}"), scope_link]
+        if self.page == "Logs":
+            heading.extend([self._button(f"  {_LOG_MODES[self.log_mode]} [f]", self._cycle_log_mode),
+                            ("class:muted", following)])
+        return heading
 
     def _outbox_filters(self) -> StyleAndTextTuples:
         return [self._button(f" {title} ", partial(self._set_send_filter, index),
@@ -856,6 +924,8 @@ class _Panel:
             return [("", " ↑↓ 选择   Enter 应用   "), self._button("Esc 返回", self._leave_topics)]
         if self.detail_key is not None:
             return [self._button(" Esc 返回 ", self._close_detail), ("", " ↑↓ 滚动")]
+        if self.page == "Settings":
+            return [("", " ↑↓ 选择   Enter 切换   "), self._button("? 帮助", self._toggle_help)]
         pause = "恢复发送" if self.live.paused else "暂停发送"
         primary = [self._button(" / 查找会话 ", partial(self._show_topics, search=True)),
                    self._button(f" p {pause} ", self._toggle_sends),
@@ -882,7 +952,7 @@ class _Panel:
             selected = index == cursor and not self._topics_focused()
             marker = "› " if selected else "  "
             style = f"class:selected {row.style}" if selected else row.style
-            fragments.append(self._button(f"{marker}{text}\n", partial(self._open_detail, row.key),
+            fragments.append(self._button(f"{marker}{text}\n", partial(self._activate_row, row.key),
                                           style=style))
         return fragments
 
@@ -896,11 +966,26 @@ class _Panel:
 
     def _local_rows(self) -> list[_Row]:
         if self.page == "Logs":
-            return [_Row(text, style) for style, text in self.logs.lines(self.watching)] or [
-                _Row("等待运行日志。", "class:muted")]
+            width = max(2, self._content_width() - 1)
+            return [_Row(text if self.log_mode == "detail" else _fit(text, width), style)
+                    for style, text in self.logs.lines(self.watching, mode=self.log_mode,
+                                                       titles=self.live.chat_titles)] or [
+                _Row("当前没有异常日志。" if self.log_mode == "warnings" else "当前没有可显示的日志。",
+                     "class:muted")]
+        if self.page == "Settings":
+            proactive = "开" if self.live.proactive_enabled else "关"
+            history = "开" if self.live.cross_chat_history else "关"
+            return [
+                _Row(f"群聊主动参与   {proactive}", key="proactive"),
+                _Row("  允许模型判断何时加入普通群聊。", "class:muted"),
+                _Row(f"私聊查群消息   {history}", key="cross_chat_history"),
+                _Row("  仅白名单内的管理员私聊可查已收录的群消息。", "class:muted"),
+                _Row(f"日志显示       {_LOG_MODES[self.log_mode]}", key="log_mode"),
+                _Row("  简明、详细、仅异常。", "class:muted"),
+            ]
         return [
             _Row("查看会话", "class:accent"),
-            _Row("1–6 或 ←→    切换页面"),
+            _Row("1–7 或 ←→    切换页面"),
             _Row("/ 或 Tab     查找会话或聚焦会话列表"),
             _Row("↑↓           移动选项或滚动"),
             _Row("Enter       选定会话，或展开回复和记忆详情"),
@@ -909,7 +994,7 @@ class _Panel:
             _Row("Home / End  跳到开头或末尾。End 恢复跟随新日志"),
             _Row(""),
             _Row("运行控制", "class:accent"),
-            _Row("f            更改发送筛选"),
+            _Row("f            更改发送筛选或切换日志显示"),
             _Row("r            刷新面板"),
             _Row("p            暂停或恢复所有会话的新发送"),
             _Row("q            确认停止 Bot"),
@@ -952,7 +1037,7 @@ class _Panel:
         return _View(self.page, self.watching, self.send_filter, self.detail_key, width)
 
     def _request_view(self) -> None:
-        if self.page in {"Logs", "Help"}:
+        if self.page in _LOCAL_PAGES:
             self._set_rows(self._local_rows())
         else:
             self._view_changed.set()
@@ -974,7 +1059,7 @@ class _Panel:
             view = self._view()
             refresh, self._refresh_topics = self._refresh_topics, False
             manual, self._manual_refresh = self._manual_refresh, False
-            if not refresh and view.page in {"Logs", "Help"}:
+            if not refresh and view.page in _LOCAL_PAGES:
                 continue
             try:
                 snapshot, rows = await self.runtime.read(
@@ -1004,7 +1089,7 @@ class _Panel:
                 self._notify("已刷新")
             self.app.invalidate()
 
-    async def _update_status(self, *, toggle: bool = False) -> None:
+    async def _update_status(self, *, toggle: str | None = None) -> None:
         pending = {scope: row["pending"] for scope, row in self.scopes.items() if row["pending"]}
         live = await self.runtime.status(pending, toggle=toggle)
         previous, self.live = self.live, live
@@ -1012,13 +1097,20 @@ class _Panel:
             self._filter_topics()
         if self.page == "Overview" and (previous.poll_error != live.poll_error
                 or previous.telegram_privacy_restricted != live.telegram_privacy_restricted
-                or previous.queue_status != live.queue_status or previous.chat_titles != live.chat_titles):
+                or previous.queue_status != live.queue_status or previous.chat_titles != live.chat_titles
+                or previous.proactive_enabled != live.proactive_enabled):
             self._request_view()
         elif self.page in {"Overview", "Outbox"} and previous.paused != live.paused:
             self._request_view()
-        if toggle:
+        if self.page == "Settings" and previous != live:
+            self._request_view()
+        if toggle == "delivery":
             self._notify("已暂停新发送，Bot 仍在收取和处理消息。" if live.paused
                          else "已恢复发送，Bot 会重新检查待发回复。")
+        elif toggle == "proactive":
+            self._notify(f"群聊主动参与已{'开启' if live.proactive_enabled else '关闭'}")
+        elif toggle == "cross_chat_history":
+            self._notify(f"私聊查群消息已{'开启' if live.cross_chat_history else '关闭'}")
         if previous != live or toggle:
             self.app.invalidate()
 
@@ -1084,7 +1176,20 @@ class _Panel:
     def _cycle_send_filter(self) -> None:
         self._set_send_filter((self.send_filter + 1) % len(_SEND_FILTERS))
 
-    def _open_detail(self, key: str) -> None:
+    def _cycle_log_mode(self) -> None:
+        modes = PANEL_LOG_MODES
+        self.log_mode = modes[(modes.index(self.log_mode) + 1) % len(modes)]
+        if self.page == "Logs":
+            self.follow_logs = True
+        self._request_view()
+
+    def _activate_row(self, key: str) -> None:
+        if self.page == "Settings":
+            if key == "log_mode":
+                self._cycle_log_mode()
+            else:
+                self._toggle_setting(key)
+            return
         self.detail_key = key
         self.content_row = 0
         self._leave_topics()
@@ -1108,13 +1213,21 @@ class _Panel:
             return
         if self._topics_focused():
             self._leave_topics()
+        if self.page == "Settings":
+            options = [index for index, row in enumerate(self.rows) if row.key is not None]
+            selected = options.index(self.content_row)
+            self.content_row = options[max(0, min(len(options) - 1, selected + delta))]
+            return
         self.content_row = max(0, min(len(self.rows) - 1, self._content_cursor().y + delta))
         self.follow_logs = False
 
     def _toggle_sends(self) -> None:
-        if self._send_toggle is None or self._send_toggle.done():
-            self._notify("等待 Bot 处理发送开关…")
-            self._send_toggle = self.app.create_background_task(self._update_status(toggle=True))
+        self._toggle_setting("delivery")
+
+    def _toggle_setting(self, setting: str) -> None:
+        if self._setting_task is None or self._setting_task.done():
+            self._notify("等待 Bot 应用设置…")
+            self._setting_task = self.app.create_background_task(self._update_status(toggle=setting))
 
     def _toggle_help(self) -> None:
         if self.page == "Help":
@@ -1163,7 +1276,7 @@ class _Panel:
                 if self.topic_keys:
                     self._select_scope(self.topic_keys[self.topic_row])
             elif (key := self._current_key()) is not None:
-                self._open_detail(key)
+                self._activate_row(key)
 
         @keys.add("up", filter=~confirming)
         @keys.add("down", filter=~confirming)
@@ -1185,9 +1298,10 @@ class _Panel:
                 shifts = {"up": -1, "down": 1, "pageup": -height, "pagedown": height}
                 self._scroll(shifts[key], topics=topics)
 
-        @keys.add("f", filter=normal & Condition(lambda: self.page == "Outbox" and self.detail_key is None))
-        def filter_sends(_event):
-            self._cycle_send_filter()
+        @keys.add("f", filter=normal & Condition(lambda: self.page in {"Outbox", "Logs"}
+                                               and self.detail_key is None))
+        def change_filter(_event):
+            (self._cycle_log_mode if self.page == "Logs" else self._cycle_send_filter)()
 
         @keys.add("r", filter=normal)
         def refresh(_event):

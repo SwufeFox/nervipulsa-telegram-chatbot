@@ -46,9 +46,10 @@ def test_autonomous_send_logs_actual_status_without_content(config, transport, c
 
     client.send_message = send_message
     with caplog.at_level(logging.INFO):
-        outcome = run(bot._send_action(chat_id=123, topic_id=5, text="private output sentinel", reply_to=None))
+        outcome = run(bot._send_action(chat_id=fixtures.TEST_CHAT, topic_id=5,
+                                       text="private output sentinel", reply_to=None))
     assert outcome.status == SendStatus.UNKNOWN
-    assert "autonomous send chat_id=123 topic_id=5 status=unknown dry_run=False" in caplog.text
+    assert f"autonomous send chat_id={fixtures.TEST_CHAT} topic_id=5 status=unknown dry_run=False" in caplog.text
     assert "private output sentinel" not in caplog.text
     assert "remote response secret" not in caplog.text
     store.close()
@@ -69,7 +70,7 @@ def test_transport_category_reaches_action_log(config, caplog, error, status, ca
     bot = GroupAgent(config=config, store=store, client=client,
                      system_prompt="", agent_factory=lambda spec: None)
     with caplog.at_level(logging.INFO):
-        outcome = run(bot._send_action(chat_id=123, topic_id=None,
+        outcome = run(bot._send_action(chat_id=fixtures.TEST_CHAT, topic_id=None,
                                        text="private body sentinel", reply_to=None))
     assert outcome.status is status
     assert outcome.error_category == category
@@ -91,7 +92,7 @@ def test_untrusted_category_is_not_logged(config, transport, caplog):
 
     client.send_message = send_message
     with caplog.at_level(logging.INFO):
-        run(bot._send_action(chat_id=123, topic_id=None, text="secret body", reply_to=None))
+        run(bot._send_action(chat_id=fixtures.TEST_CHAT, topic_id=None, text="secret body", reply_to=None))
     assert "error_category=unknown" in caplog.text
     assert "secret" not in caplog.text
     store.close()

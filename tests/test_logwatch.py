@@ -84,7 +84,8 @@ def test_status_snapshot_reports_backlog_age_and_running_turn(tmp_path):
             limits={"max_activations_per_hour": 60, "max_actions_per_hour": 20},
         )
         assert lines[0].startswith("status: pending=400 running=1")
-        assert "activations=1/60" in lines[0]
+        assert lines[0].endswith("activations=1 delivered=0")
+        assert any("chat:-100(supergroup)" in line and "activations=1/60" in line for line in lines[1:])
         assert any("chat:-100(supergroup)" in line and "pending=400" in line
                    and "oldest 43m" in line for line in lines[1:])
         assert any("chat:42(dm)" in line and "pending=0" in line

@@ -195,13 +195,18 @@ decision and send. When the model chose to stay quiet and supplied a reason,
 the overview shows that reason. Press `/` to find a conversation by chat title,
 chat ID, or topic ID.
 
-Click a tab or press `1`–`6` to switch views. On the send page (发送), press `f`
-to filter by status. Press `Enter` to open a send or memory, and `Esc` to go back.
-Press `?` for keys, `r` to refresh, or `q` to confirm shutdown.
+Click a tab or press `1`–`7` to switch views. Press `f` on the send page (发送)
+to filter by status or on the logs page (日志) to switch between concise events,
+full diagnostics, and warnings. Press `Enter` to open a send or memory and `Esc`
+to return. Press `?` for keys, `r` to refresh, or `q` to confirm shutdown.
 
 Database views load in the background. You can switch tabs, open help, and
 request shutdown while a view is loading. The send toggle confirms once the
 bot applies it.
+
+The settings page (设置, `7`) controls proactive group participation, group
+history lookup, and log display for the current run. Select a row and press
+`Enter` to change it. Set the startup values in the configuration file.
 
 Press `p` to pause or resume sends across all topics. Ingest and autonomous
 decisions continue, and an already claimed send can finish. On resume, the
@@ -240,6 +245,8 @@ The settings you are most likely to touch:
 | `debounce_seconds` | `3.5` | How long it waits for more messages before answering, so a two-line question is one answer. |
 | `history_messages` | `24` | Rolling conversation history size; explicit reads and bounded memory context are separate. |
 | `proactive.enabled` | omitted | Let the model consider ambient chat. Set `false` to process addressed messages and follow-ups only. |
+| `features.cross_chat_history` | `false` | Let private chats whose ID appears in both `allowed_chat_ids` and `admin_user_ids` query stored messages from allowed groups. |
+| `logging.panel_log_mode` | `summary` | Set the panel log view to `summary`, `detail`, or `warnings`. |
 | `context_limit` | `1000000` | Character budget for Core’s serialized model view. |
 | `max_output_tokens` | `1000000` | Finite output token cap sent to the provider; see below. |
 | `request_timeout` | `900` | Must outlive a long reply, or a good answer gets cut off. |
@@ -256,6 +263,13 @@ The settings you are most likely to touch:
 | Participation classifier | Set `classifier_model` to a chat model on the same endpoint. Ambient batches below `proactive.min_confidence` are archived without waking the main model. Set `classifier_vision = true` for a model that can read images. |
 | Reminders | Ask in the topic for a reminder in `30m`, at an ISO time with an offset, or on a five-field cron schedule. `reminder_timezone` sets the cron timezone. Restarts coalesce missed repeats into one wake. |
 | Model selection and compaction | Add provider model IDs to `allowed_models` for `/model`. Set `compaction_model` to use a separate summary model. Both settings reuse the configured provider credentials. |
+
+With group history enabled, an authorized operator can ask in private which
+people the bot has seen speaking or what it captured in a group. Results carry
+the source chat, topic, and message. Coverage depends on the messages Telegram
+gave the bot, and observed senders represent recent activity. Turning the
+setting off stops new lookups. Previously retrieved evidence can remain in the
+operator's private model session, which `/new` can replace.
 
 ### Linux service installation
 

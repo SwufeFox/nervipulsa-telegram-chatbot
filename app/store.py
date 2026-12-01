@@ -145,6 +145,8 @@ CREATE TABLE IF NOT EXISTS observation_events (
 );
 CREATE INDEX IF NOT EXISTS observation_events_scope
     ON observation_events (chat_id, topic_id, sequence);
+CREATE INDEX IF NOT EXISTS observation_events_chat_sequence
+    ON observation_events (chat_id, sequence);
 CREATE INDEX IF NOT EXISTS observation_message_scope
     ON observation_events (chat_id, topic_id, json_extract(payload_json, '$.message_id'), sequence);
 CREATE TABLE IF NOT EXISTS media_descriptions (
@@ -1011,6 +1013,41 @@ class Store:
             records.append(dict(sequence=row['sequence'], type=row['kind'],
                                 received_at=row['received_at'], payload=payload))
         return records
+
+    def group_history(self, chat_ids: tuple[int, ...], *, observed_through: int,
+                      topic_id: int | None, before_sequence: int | None, query: str | None,
+                      human_only: bool, limit: int) -> list[sqlite3.Row]:
+        """Bounded source events from the groups already authorized by the caller."""
+        if not chat_ids:
+            return []
+        slots = ",".join("?" for _ in chat_ids)
+        sql = ("SELECT chat_id, topic_id, sequence, kind, received_at,"
+               " json_extract(payload_json, '$.message_id') AS message_id,"
+               " json_extract(payload_json, '$.sender_id') AS sender_id,"
+               " json_extract(payload_json, '$.sender_label') AS sender_label,"
+               " json_extract(payload_json, '$.is_bot') AS is_bot")
+        if not human_only:
+            sql += ", json_extract(payload_json, '$.text') AS text"
+        sql += (f" FROM observation_events WHERE chat_id IN ({slots}) AND sequence <= ?"
+                " AND kind IN ('message','message_edit','bot_message')")
+        params: list[Any] = [*chat_ids, observed_through]
+        if topic_id is not None:
+            sql += " AND topic_id = ?"
+            params.append(topic_id)
+        if before_sequence is not None:
+            sql += " AND sequence < ?"
+            params.append(before_sequence)
+        if human_only:
+            sql += (" AND kind != 'bot_message' AND is_bot IS NOT 1"
+                    " AND json_type(payload_json, '$.sender_id') = 'integer' AND sender_id > 0")
+        terms = search_terms(query) if query else ()
+        if terms:
+            sql += " AND (" + " OR ".join(
+                "casefold(COALESCE(json_extract(payload_json, '$.text'), '')) LIKE ? ESCAPE '\\'"
+                for _ in terms
+            ) + ")"
+            params.extend(like_pattern(term) for term in terms)
+        return self._query(sql + " ORDER BY sequence DESC LIMIT ?", (*params, limit))
 
     def history_sender(self, chat_id: int, topic_id: int | None, label: str, observed_through: int) -> int:
         """Resolve an exact historical label to the same person across name changes."""
@@ -2157,17 +2194,17 @@ class Store:
         )
         return float(rows[0]["t"]) if rows and rows[0]["t"] is not None else None
 
-    def count_activations_since(self, chat_id: int, since: float) -> int:
-        """Model opportunities granted since `since`, across all topics.
+    def activation_counts_since(self, since: float, *, chat_id: int | None = None) -> dict[int, int]:
+        """Count workflow reservations that could reach the chat model."""
+        sql = ("SELECT chat_id, COUNT(*) AS n FROM workflows WHERE created_at >= ?"
+               " AND COALESCE(outcome, '') NOT IN ('proactive_disabled','classifier_declined','bot_only_batch')")
+        params = (since,) if chat_id is None else (since, chat_id)
+        if chat_id is not None:
+            sql += " AND chat_id = ?"
+        return {row["chat_id"]: row["n"] for row in self._query(sql + " GROUP BY chat_id", params)}
 
-        This is the cost brake: observations can arrive freely, but the number
-        of times the model is asked to look is bounded per hour.
-        """
-        rows = self._query(
-            "SELECT COUNT(*) AS n FROM workflows WHERE chat_id = ? AND created_at >= ?",
-            (chat_id, since),
-        )
-        return int(rows[0]["n"]) if rows else 0
+    def count_activations_since(self, chat_id: int, since: float) -> int:
+        return self.activation_counts_since(since, chat_id=chat_id).get(chat_id, 0)
 
     def record_bot_message(self, *, chat_id: int, topic_id: int | None, message_id: int,
                            text: str, sender_label: str, sender_id: int | None,

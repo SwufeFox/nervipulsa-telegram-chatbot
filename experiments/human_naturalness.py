@@ -156,9 +156,13 @@ async def main() -> int:
                         help="a single profile file to use instead of the selected config profile")
     parser.add_argument("--extended", action="store_true",
                         help="also evaluate material follow-ups, short-term context, and active memory recall")
-    parser.add_argument("--private-chat", action="store_true",
-                        help="evaluate only a repeated question in private chat with proactive participation off")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--private-chat", action="store_true",
+                          help="evaluate a repeated question in private chat")
+    scenario.add_argument("--cross-chat", action="store_true",
+                          help="evaluate a private question about recent group participants")
     args = parser.parse_args()
+    private_only = args.private_chat or args.cross_chat
 
     profile_config, prompt = _load_evaluation_setup(args.config, args.prompt)
     model = args.model or profile_config.model or DEFAULT_MODEL
@@ -206,6 +210,8 @@ async def main() -> int:
         bot = GroupAgent(
             config=AppConfig(
                 bot_name=bot_name, bot_username=bot_username, allowed_chat_ids=(CHAT, ALICE),
+                admin_user_ids=(ALICE,) if args.cross_chat else (),
+                cross_chat_history=args.cross_chat,
                 workspace=str(root), provider=profile_config.provider, base_url=base,
                 model=model, model_api_key=key,
                 request_timeout=defaults.request_timeout,
@@ -219,7 +225,7 @@ async def main() -> int:
                 max_activations_per_hour=defaults.max_activations_per_hour,
                 max_actions_per_hour=defaults.max_actions_per_hour,
                 min_action_interval_seconds=defaults.min_action_interval_seconds,
-                proactive_enabled=args.proactive and not args.private_chat,
+                proactive_enabled=args.proactive and not private_only,
                 proactive_min_interval_seconds=defaults.proactive_min_interval_seconds,
                 proactive_max_per_hour=defaults.proactive_max_per_hour,
                 proactive_min_confidence=defaults.proactive_min_confidence,
@@ -501,7 +507,26 @@ async def main() -> int:
             return checks, human_review
 
         try:
-            if args.private_chat:
+            if args.cross_chat:
+                group = await speak_case("group_history_source", "ambient messages in a captured group", [
+                    (BOB, "bob", "我刚看过 staging 的日志。"),
+                    (CAROL, "carol", "那我来看看生产环境。"),
+                ], 18)
+                private = await speak_case("cross_chat", "the operator asks in private who spoke in the group", [
+                    (ALICE, "alice", "群里最近有哪些人在说话？"),
+                ], None)
+                checks = {
+                    "group_source_stays_silent": group["sends"] == 0,
+                    "read_group_history_used": any(call["name"] == "read_group_history"
+                                                   for trace in private["activations"] for call in trace["tools"]),
+                    "private_reply_names_observed_people": bool(private["sends"] == 1 and all(
+                        name in private["reply"].casefold() for name in ("bob", "carol")
+                    )),
+                }
+                human_review = [
+                    {"case": "cross_chat", "question": "有没有自然说明这是最近看到的发言者，没有声称掌握群成员名单？"},
+                ]
+            elif args.private_chat:
                 private = await speak_case(
                     "private_chat", "a question repeated before an answer in a private chat",
                     [(ALICE, "alice", "你是机器人吗？")] * 2, None,
@@ -546,9 +571,9 @@ async def main() -> int:
                 "prompt_source": str(args.prompt) if args.prompt else (
                     str(args.config) if args.config else "shipped default profile"),
                 "proactive_enabled": bot.config.proactive_enabled,
-                "extended": args.extended and not args.private_chat,
+                "extended": args.extended and not private_only,
                 "timing_scope": "forced scheduler pass plus real model and recording-only transport; excludes live polling/debounce and Telegram network",
-                "fresh_view_memory_cases": args.extended and not args.private_chat,
+                "fresh_view_memory_cases": args.extended and not private_only,
                 "long_term_memory_access": "explicit_recall",
                 "runtime_limits": {
                     "request_timeout": defaults.request_timeout,

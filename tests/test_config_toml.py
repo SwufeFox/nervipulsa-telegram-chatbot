@@ -44,8 +44,12 @@ max_output_tokens = 8192
 [runtime]
 workspace = "state"
 
+[features]
+cross_chat_history = true
+
 [logging]
 level = "DEBUG"
+panel_log_mode = "warnings"
 """,
         encoding="utf-8",
     )
@@ -68,6 +72,8 @@ level = "DEBUG"
     assert config.max_output_tokens == 8192
     assert config.workspace == "state"
     assert config.log_level == "DEBUG"
+    assert config.cross_chat_history is True
+    assert config.panel_log_mode == "warnings"
 
 
 def test_json_config_still_loads(tmp_path: Path) -> None:
@@ -87,11 +93,14 @@ def test_json_config_still_loads(tmp_path: Path) -> None:
 
 def test_environment_still_wins_over_the_file(tmp_path: Path) -> None:
     target = tmp_path / "config.toml"
-    target.write_text('[model]\nmodel = "from-file"\n', encoding="utf-8")
+    target.write_text('[model]\nmodel = "from-file"\n[features]\ncross_chat_history = true\n', encoding="utf-8")
 
-    config = load_config(target, environ={"NERVIPULSA_MODEL": "from-env"})
+    config = load_config(target, environ={"NERVIPULSA_MODEL": "from-env", "BOT_CROSS_CHAT_HISTORY": "off",
+                                          "BOT_PANEL_LOG_MODE": "detail"})
 
     assert config.model == "from-env"
+    assert config.cross_chat_history is False
+    assert config.panel_log_mode == "detail"
 
 
 @pytest.mark.parametrize("content", ["[model\nmodel = 1", "{not json", ""])
@@ -143,6 +152,8 @@ def test_the_shipped_example_file_is_valid_and_complete() -> None:
     assert config.max_output_tokens == 1_000_000
     assert config.request_timeout == 900.0
     assert config.log_level == "INFO"
+    assert config.cross_chat_history is False
+    assert config.panel_log_mode == "summary"
     # And it must not carry a secret.
     assert config.telegram_token == ""
     assert config.model_api_key == ""

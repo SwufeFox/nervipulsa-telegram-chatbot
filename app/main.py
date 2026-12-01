@@ -37,7 +37,7 @@ from .agent import NervipulsaAgent, ScriptedAgent, build_backend
 from .bot import GroupAgent
 from .capabilities import ChatCapabilities
 from .console import Console
-from .config import AppConfig, load_config, load_profile, load_system_prompt
+from .config import PANEL_LOG_MODES, AppConfig, load_config, load_profile, load_system_prompt
 from .store import Store
 from .telegram import PythonTelegramBotTransport, TelegramClient, TransportError, create_telegram_bot
 from .turns import TurnManager
@@ -146,6 +146,10 @@ def _feature_problems(config: AppConfig) -> list[str]:
     if config.classifier_model and (not math.isfinite(config.proactive_min_confidence)
                                     or not 0 <= config.proactive_min_confidence <= 1):
         problems.append("proactive_min_confidence must be between 0 and 1 for the classifier")
+    if config.panel_log_mode not in PANEL_LOG_MODES:
+        problems.append("panel_log_mode must be summary, detail, or warnings")
+    if "cross_chat_history" in config.raw and type(config.raw["cross_chat_history"]) is not bool:
+        problems.append("cross_chat_history must be a Boolean")
     return problems
 
 
@@ -255,6 +259,7 @@ def log_poll_ingress(tick, *, paused: bool) -> None:
             "ignored=%d feedback=%d%s; sends run in background",
             tick.updates, tick.messages_stored, tick.duplicates, tick.unauthorized,
             tick.ignored, tick.feedback_updates, " (paused)" if paused else "",
+            extra={"panel_event": "detail"},
         )
 
 
@@ -292,7 +297,7 @@ def log_status(bot, config: AppConfig) -> None:
         log.warning("status snapshot failed (error_type=%s)", type(exc).__name__)
         return
     for line in lines:
-        log.info("%s", line)
+        log.info("%s", line, extra={"panel_event": "detail"})
 
 
 async def run_live(config: AppConfig, system_prompt: str, *,
