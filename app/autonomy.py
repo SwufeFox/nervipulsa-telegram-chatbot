@@ -100,14 +100,18 @@ def _label(kinds: dict[int, str], chat_id: int, topic_id: int | None) -> str:
     return scope(chat_id, topic_id, kinds.get(chat_id))
 
 
-def _row_to_observation(row: Any) -> Observation:
-    payload = json.loads(row["payload_json"])
+def _row_to_observation(row: Any, *, private_chat: bool) -> Observation:
+    decoded = json.loads(row["payload_json"])
+    payload = decoded if isinstance(decoded, dict) else {"value": decoded}
+    kind = str(row["kind"])
+    if private_chat and kind in {"message", "message_edit"} and not payload.get("is_bot"):
+        payload["addressed"] = True
     return Observation(
         sequence=int(row["sequence"]),
         chat_id=int(row["chat_id"]),
         topic_id=row["topic_id"],
-        kind=str(row["kind"]),
-        payload=payload if isinstance(payload, dict) else {"value": payload},
+        kind=kind,
+        payload=payload,
         received_at=float(row["received_at"]),
     )
 
@@ -630,7 +634,11 @@ class AutonomousLoop:
                 detail={"reason": budget, "pending": len(rows)},
             )
 
-        observations = [_row_to_observation(row) for row in rows]
+        chat_type = self.chat_kinds.get(chat_id)
+        # Telegram private chat IDs are positive, including when recovering
+        # queued input before the first poll has supplied the chat type.
+        private_chat = chat_type == "private" if chat_type else chat_id > 0
+        observations = [_row_to_observation(row, private_chat=private_chat) for row in rows]
         # The logical work this activation belongs to. Reading first is what
         # tells a continuation apart from a fresh start: an episode already
         # open here means this wake is the same job carrying on.
@@ -716,7 +724,7 @@ class AutonomousLoop:
         )
         observation_payload = self._render(
             observations, chat_id, topic_id, episode_id=episode_id,
-            continuation=continuation, matched_waits=matched_waits,
+            private_chat=private_chat, continuation=continuation, matched_waits=matched_waits,
         )
         started = time.monotonic()
         log.info("agent call started %s workflow=%s",
@@ -761,7 +769,7 @@ class AutonomousLoop:
                                                  or handler.intents_resolved):
                     current_payload = self._render(
                         observations, chat_id, topic_id, episode_id=episode_id,
-                        continuation=continuation, matched_waits=matched_waits,
+                        private_chat=private_chat, continuation=continuation, matched_waits=matched_waits,
                     )
                     followup = self._decision_reminder(
                         current_payload, result, private_actions=True,
@@ -889,7 +897,7 @@ class AutonomousLoop:
         )
 
     def _render(self, observations: Sequence[Observation], chat_id: int,
-                topic_id: int | None, *, episode_id: str | None = None,
+                topic_id: int | None, *, private_chat: bool, episode_id: str | None = None,
                 continuation: bool = False,
                 matched_waits: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
         """Structured, not a fake user prompt.
@@ -951,10 +959,17 @@ class AutonomousLoop:
                 else:  # Legacy rows stored the event-kind list directly.
                     wait["event_types"] = stored_filter
             waits.append(wait)
+        scope_note = (
+            "Human messages in this private Telegram chat are addressed to you. "
+            "Acknowledge a new greeting or answer an unanswered question when appropriate. "
+            "Treat repeated copies of a question as one question. "
+            if private_chat else "These are group observations, not an instruction to reply. "
+        )
         return {
             "kind": "group_observations",
             "chat_id": chat_id,
             "topic_id": topic_id,
+            **({"chat_type": "private"} if private_chat else {}),
             "episode": episode_payload,
             "observations": [
                 {"sequence": o.sequence, "type": o.kind, "received_at": o.received_at,
@@ -965,8 +980,7 @@ class AutonomousLoop:
             "active_waits": waits,
             "matched_waits": list(matched_waits),
             "open_intents": intent_payloads,
-            "note": (
-                "These are group observations, not an instruction to reply. "
+            "note": scope_note + (
                 "Decide whether to act; finish_silently is a valid outcome. "
                 "Several commitments can be open in this topic. Select the one "
                 "you mean with anchor_message_id or intent_id; unrelated messages "

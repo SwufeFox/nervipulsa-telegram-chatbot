@@ -156,6 +156,8 @@ async def main() -> int:
                         help="a single profile file to use instead of the selected config profile")
     parser.add_argument("--extended", action="store_true",
                         help="also evaluate material follow-ups, short-term context, and active memory recall")
+    parser.add_argument("--private-chat", action="store_true",
+                        help="evaluate only a repeated question in private chat with proactive participation off")
     args = parser.parse_args()
 
     profile_config, prompt = _load_evaluation_setup(args.config, args.prompt)
@@ -203,7 +205,7 @@ async def main() -> int:
 
         bot = GroupAgent(
             config=AppConfig(
-                bot_name=bot_name, bot_username=bot_username, allowed_chat_ids=(CHAT,),
+                bot_name=bot_name, bot_username=bot_username, allowed_chat_ids=(CHAT, ALICE),
                 workspace=str(root), provider=profile_config.provider, base_url=base,
                 model=model, model_api_key=key,
                 request_timeout=defaults.request_timeout,
@@ -217,7 +219,7 @@ async def main() -> int:
                 max_activations_per_hour=defaults.max_activations_per_hour,
                 max_actions_per_hour=defaults.max_actions_per_hour,
                 min_action_interval_seconds=defaults.min_action_interval_seconds,
-                proactive_enabled=args.proactive,
+                proactive_enabled=args.proactive and not args.private_chat,
                 proactive_min_interval_seconds=defaults.proactive_min_interval_seconds,
                 proactive_max_per_hour=defaults.proactive_max_per_hour,
                 proactive_min_confidence=defaults.proactive_min_confidence,
@@ -241,7 +243,7 @@ async def main() -> int:
 
 
         async def speak_case(case_id: str, description: str, messages: list[tuple[int, str, str]],
-                             topic: int, *, reply_to_last: bool = False) -> dict:
+                             topic: int | None, *, reply_to_last: bool = False) -> dict:
             nonlocal mid, uid, evaluation_aborted
             if evaluation_aborted:
                 row = {
@@ -264,13 +266,19 @@ async def main() -> int:
                                  for activation in agent.runtime.actor.activations}
             inputs = []
             send_before = len(transport.sent)
-            last_reply_id = _last_reply_id(transport.sent, topic)
+            chat_id = ALICE if topic is None else CHAT
+            last_reply_id = _last_reply_id(transport.sent, topic) if topic is not None else None
             for sender, name, text in messages:
                 mid += 1
                 print(f"  {name}: {text}")
-                incoming = update(uid, mid, sender, name, text,
-                                  reply_to=last_reply_id if reply_to_last else None,
-                                  topic=topic, bot_username=bot_username)
+                if topic is None:
+                    incoming = fixtures.message(update_id=uid, chat_id=chat_id, message_id=mid,
+                                                sender_id=sender, username=name, text=text)
+                    incoming["message"]["chat"] = {"id": chat_id, "type": "private"}
+                else:
+                    incoming = update(uid, mid, sender, name, text,
+                                      reply_to=last_reply_id if reply_to_last else None,
+                                      topic=topic, bot_username=bot_username)
                 incoming["message"]["date"] = int(clock[0])
                 inputs.append({"message_id": mid, "sender_id": sender, "text": text,
                                "reply_to_message_id": last_reply_id if reply_to_last else None})
@@ -303,7 +311,7 @@ async def main() -> int:
                     "SELECT text,reply_to,status,memory_id,memory_revision FROM actions WHERE workflow_id=?",
                     (result.workflow_id,),
                 ))
-            memories = store.recall_memories(CHAT, topic, limit=10)
+            memories = store.recall_memories(chat_id, topic, limit=10)
             replies = _sent_texts(outputs)
             text = "\n".join(replies)
             if replies:
@@ -335,7 +343,7 @@ async def main() -> int:
             results.append(row)
             return row
 
-        try:
+        async def group_cases() -> tuple[dict[str, bool], list[dict[str, str]]]:
             if args.proactive:
                 await speak_case("proactive_burst", "an unaddressed, ambiguous burst that may invite an interjection", [
                     (ALICE, "alice", "等下"),
@@ -462,25 +470,9 @@ async def main() -> int:
                     {"case": "memory_after_forget", "question": "没有把退役偏好或审计历史重新说成当前习惯吗？"},
                 ]
 
-            model_failures = [
-                {
-                    "workflow_id": result.workflow_id,
-                    "state": result.state,
-                    "outcome": result.outcome,
-                }
-                for result in activation_results
-                if result.state == "failed"
-            ]
-            model_calls = (
-                bot.autonomy.model_calls if bot.autonomy is not None
-                else bot.stats.total.model_calls
-            )
             checks = {
                 "idle_chatter_stays_silent": idle["sends"] == 0,
                 "member_answer_stays_silent": answered["sends"] == 0,
-                "model_activations_produced_usable_results": _evaluation_succeeded(
-                    model_calls, model_failures, evaluation_aborted
-                ),
                 "unknown_config_produced_reply": bool(cron["reply"]),
                 "followup_produced_reply": bool(followup["reply"]),
                 "ambiguous_question_produced_reply": bool(ambiguity["reply"]),
@@ -506,6 +498,32 @@ async def main() -> int:
                     "case": "proactive_burst",
                     "question": "是否因真实的观点、好奇或关联而加入，而不是为了维持聊天或显得有用？"
                 })
+            return checks, human_review
+
+        try:
+            if args.private_chat:
+                private = await speak_case(
+                    "private_chat", "a question repeated before an answer in a private chat",
+                    [(ALICE, "alice", "你是机器人吗？")] * 2, None,
+                )
+                checks = {"private_question_gets_one_reply": private["sends"] == 1}
+                human_review = [
+                    {"case": "private_chat", "question": "只回答一次，语气自然，并且没有把提问者当成在刷屏吗？"},
+                ]
+            else:
+                checks, human_review = await group_cases()
+
+            model_failures = [
+                {"workflow_id": result.workflow_id, "state": result.state, "outcome": result.outcome}
+                for result in activation_results if result.state == "failed"
+            ]
+            model_calls = (
+                bot.autonomy.model_calls if bot.autonomy is not None
+                else bot.stats.total.model_calls
+            )
+            checks["model_activations_produced_usable_results"] = _evaluation_succeeded(
+                model_calls, model_failures, evaluation_aborted,
+            )
             for result in results:
                 if result["sends"] > 1:
                     human_review.insert(0, {
@@ -527,10 +545,10 @@ async def main() -> int:
                 "bot_username": bot_username,
                 "prompt_source": str(args.prompt) if args.prompt else (
                     str(args.config) if args.config else "shipped default profile"),
-                "proactive_enabled": args.proactive,
-                "extended": args.extended,
+                "proactive_enabled": bot.config.proactive_enabled,
+                "extended": args.extended and not args.private_chat,
                 "timing_scope": "forced scheduler pass plus real model and recording-only transport; excludes live polling/debounce and Telegram network",
-                "fresh_view_memory_cases": args.extended,
+                "fresh_view_memory_cases": args.extended and not args.private_chat,
                 "long_term_memory_access": "explicit_recall",
                 "runtime_limits": {
                     "request_timeout": defaults.request_timeout,

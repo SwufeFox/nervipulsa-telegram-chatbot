@@ -205,6 +205,44 @@ def test_live_admin_commands_and_proactive_switch_are_scope_aware(config, clock,
     asyncio.run(scenario())
 
 
+def test_private_message_reaches_model_after_restart_with_proactive_off(config, clock, tmp_path):
+    chat_id = fixtures.ALICE
+    config = replace(config, allowed_chat_ids=(*config.allowed_chat_ids, chat_id),
+                     proactive_enabled=False, idle_seconds=0)
+    transport = FakeTransport()
+    path = tmp_path / "db"
+    update = message(451, "Are you there?", chat_id=chat_id, topic=None)
+    update["message"]["chat"] = {"id": chat_id, "type": "private"}
+
+    def respond(request):
+        payload = observation(request)
+        assert payload["chat_type"] == "private"
+        assert payload["observations"][0]["payload"]["addressed"] is True
+        return tool("send_message", text="I'm here.", reply_to=451)
+
+    async def scenario():
+        with closing(Store(path, clock=clock)) as store:
+            bot, _ = build(config, store, clock, transport, respond)
+            await bot.start()
+            try:
+                await ingest(bot, transport, [update])
+            finally:
+                await bot.stop()
+
+        with closing(Store(path, clock=clock)) as store:
+            bot, _ = build(config, store, clock, transport, respond)
+            await bot.start()
+            try:
+                await bot.autonomous_step(force=True)
+                assert [(send["chat_id"], send["text"]) for send in transport.sends] == [
+                    (chat_id, "I'm here.")
+                ]
+            finally:
+                await bot.stop()
+
+    asyncio.run(scenario())
+
+
 def test_group_compact_uses_independent_model_and_checkpoints(config, clock, tmp_path):
     config = replace(config, idle_seconds=0, min_action_interval_seconds=0,
                      context_limit=30_000, compaction_model="small-summary")

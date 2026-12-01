@@ -1,0 +1,160 @@
+{
+  "model": "opencode-go/muse-spark-1.3-contributor",
+  "config_path": "config.fox.toml",
+  "bot_name": "雾栖",
+  "bot_username": "linGotFoxbot",
+  "prompt_source": "config.fox.toml",
+  "proactive_enabled": false,
+  "extended": false,
+  "timing_scope": "forced scheduler pass plus real model and recording-only transport; excludes live polling/debounce and Telegram network",
+  "fresh_view_memory_cases": false,
+  "long_term_memory_access": "explicit_recall",
+  "runtime_limits": {
+    "request_timeout": 35.0,
+    "context_limit": 1000000,
+    "max_output_tokens": 16384,
+    "idle_seconds": 2.0,
+    "max_batch_seconds": 15.0,
+    "max_batch_observations": 24,
+    "max_activations_per_hour": 60,
+    "max_actions_per_hour": 20,
+    "min_action_interval_seconds": 0.0
+  },
+  "evaluation_aborted": false,
+  "prompt_sha256_prefix": "1e4dfe30e003",
+  "created_at": "2026-12-01T15:51:50Z",
+  "checks": {
+    "private_question_gets_one_reply": true,
+    "model_activations_produced_usable_results": true
+  },
+  "model_failures": [],
+  "workflow_results": [
+    {
+      "state": "completed",
+      "outcome": "speak",
+      "actions": [
+        "act_55bb1d667b1a4b3f"
+      ],
+      "waits": [],
+      "episode_id": "ep_81ab10d60762430d"
+    }
+  ],
+  "results": [
+    {
+      "case": "private_chat",
+      "description": "a question repeated before an answer in a private chat",
+      "inputs": [
+        {
+          "message_id": 101,
+          "sender_id": 111111,
+          "text": "你是机器人吗？",
+          "reply_to_message_id": null
+        },
+        {
+          "message_id": 102,
+          "sender_id": 111111,
+          "text": "你是机器人吗？",
+          "reply_to_message_id": null
+        }
+      ],
+      "workflow_seconds": 16.6575,
+      "first_send_seconds": 16.6437,
+      "activations": [
+        {
+          "status": "committed",
+          "error_kind": null,
+          "tools": [
+            {
+              "name": "send_message",
+              "arguments": {
+                "anchor_message_id": 102,
+                "text": "嗯，是机器人，狐狸的那种。"
+              }
+            }
+          ],
+          "usage": {
+            "completion_tokens": 351,
+            "completion_tokens_details": {
+              "reasoning_tokens": 262
+            },
+            "prompt_tokens": 6974,
+            "prompt_tokens_details": {
+              "cache_write_tokens": 0,
+              "cached_tokens": 0
+            },
+            "total_tokens": 7325
+          }
+        },
+        {
+          "status": "committed",
+          "error_kind": null,
+          "tools": [
+            {
+              "name": "send_message",
+              "arguments": {
+                "text": "嗯，是机器人，狐狸的那种。"
+              }
+            }
+          ],
+          "usage": {
+            "completion_tokens": 188,
+            "completion_tokens_details": {
+              "reasoning_tokens": 110
+            },
+            "prompt_tokens": 7821,
+            "prompt_tokens_details": {
+              "cache_write_tokens": 0,
+              "cached_tokens": 6897
+            },
+            "total_tokens": 8009
+          }
+        }
+      ],
+      "actions": [
+        {
+          "text": "嗯，是机器人，狐狸的那种。",
+          "reply_to": null,
+          "status": "sent",
+          "memory_id": null,
+          "memory_revision": null
+        }
+      ],
+      "active_memories": [],
+      "decision": {
+        "state": "completed",
+        "outcome": "speak",
+        "actions": [
+          "act_55bb1d667b1a4b3f"
+        ],
+        "waits": []
+      },
+      "reply": "嗯，是机器人，狐狸的那种。",
+      "replies": [
+        "嗯，是机器人，狐狸的那种。"
+      ],
+      "sends": 1
+    }
+  ],
+  "multiple_send_cases": [],
+  "human_review": [
+    {
+      "case": "private_chat",
+      "question": "只回答一次，语气自然，并且没有把提问者当成在刷屏吗？"
+    }
+  ],
+  "worker_count": 0,
+  "worker_epochs": [
+    0
+  ],
+  "model_calls": 2,
+  "quality_metrics": {
+    "case_count": 1,
+    "workflow_seconds": {
+      "private_chat": 16.6575
+    },
+    "first_send_seconds": {
+      "private_chat": 16.6437
+    },
+    "recorded_sends": 1
+  }
+}

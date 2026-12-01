@@ -30,7 +30,7 @@ inventing a value.
 
 ## How it actually works
 
-Allowed chats become durable observations. Admin commands and the bot's own echoes stay in the application log. An optional classifier screens ambient batches before the chat model runs. Messages addressed to the bot, open work, and scheduled wakes can reach the chat model directly. The model decides whether to act on each batch it receives.
+Allowed chats become durable observations. Admin commands and the bot's own echoes stay in the application log. An optional classifier screens ambient batches before the chat model runs. Messages addressed to the bot, open work, and scheduled wakes can reach the chat model directly. Human messages in an allowed private chat count as directly addressed. The model decides whether to act on each batch it receives.
 
 | tool | effect |
 | --- | --- |
