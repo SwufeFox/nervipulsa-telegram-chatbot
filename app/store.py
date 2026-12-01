@@ -1970,6 +1970,25 @@ class Store:
             (limit,),
         )
 
+    def recent_actions(
+        self, *, scope: tuple[int, int | None] | None = None,
+        statuses: Sequence[str] = (), limit: int = 30,
+    ) -> list[sqlite3.Row]:
+        filters = []
+        params: list[Any] = []
+        if scope is not None:
+            filters.append("chat_id = ? AND topic_id IS ?")
+            params.extend(scope)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            filters.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        return self._query(
+            "SELECT * FROM actions" + where + " ORDER BY created_at DESC, action_id DESC LIMIT ?",
+            (*params, limit),
+        )
+
     def get_action(self, action_id: str) -> sqlite3.Row | None:
         rows = self._query("SELECT * FROM actions WHERE action_id = ?", (action_id,))
         return rows[0] if rows else None

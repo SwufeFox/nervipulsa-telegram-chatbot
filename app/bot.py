@@ -203,6 +203,7 @@ class GroupAgent:
         # chat_id -> Bot API chat type, learned while ingesting. A log line
         # reading `chat:-1004…(group)` is worth much more than the bare id.
         self.chat_kinds: dict[int, str] = {}
+        self.chat_titles: dict[int, str] = {}
         self._workers: set[asyncio.Task] = set()
         self._worker_limit = asyncio.Semaphore(4)
         # Guarded in `_autonomous_pass`: the wake loop must not start a second
@@ -567,13 +568,17 @@ class GroupAgent:
             return
 
         tick.messages_stored += 1
-        if inbound.chat_type:
-            chat_id, chat_type = inbound.chat_id, inbound.chat_type
-            remember_chat_type = lambda: self.chat_kinds.__setitem__(chat_id, chat_type)
-            if after_commit is None:
-                remember_chat_type()
-            else:
-                after_commit.append(remember_chat_type)
+
+        def remember_chat() -> None:
+            if inbound.chat_type:
+                self.chat_kinds[inbound.chat_id] = inbound.chat_type
+            if inbound.chat_title:
+                self.chat_titles[inbound.chat_id] = inbound.chat_title
+
+        if after_commit is None:
+            remember_chat()
+        else:
+            after_commit.append(remember_chat)
         preview = logwatch.summary(inbound.text, self.config.log_summary_chars)
         stored_log = lambda: log.info(
             "stored %s message_id=%s sender=%s kind=%s%s",
@@ -666,6 +671,8 @@ class GroupAgent:
                 return await self._process_turn(turn, tick)
 
     def _take_recovery(self, tick: TickStats, *, sends_only: bool = False) -> list[Any]:
+        if self.stats.paused:
+            return []
         sends, self._recovered_sends = self._recovered_sends, []
         decisions = []
         if not sends_only:
@@ -1092,6 +1099,11 @@ class GroupAgent:
         tick: TickStats,
     ) -> None:
         """Claim, send, record. The claim is the last durable step before I/O."""
+        if self.stats.paused:
+            record = self.store.get_send(decision_id)
+            if record is not None and record.status == "pending":
+                self._recovered_sends.append(record)
+            return
         if not self.store.mark_sending(decision_id):
             log.warning("send %s was not claimable; skipping", decision_id)
             self.store.cancel_pending(decision_id, "obsolete or not claimable")
@@ -1293,9 +1305,15 @@ class GroupAgent:
 
     def pause(self) -> None:
         self.stats.paused = True
+        if self.autonomy is not None:
+            self.autonomy.delivery_paused = True
+        log.info("send delivery paused (collection continues)")
 
     def resume(self) -> None:
         self.stats.paused = False
+        if self.autonomy is not None:
+            self.autonomy.delivery_paused = False
+        log.info("send delivery resumed")
 
     def set_proactive(self, enabled: bool) -> None:
         self.stats.proactive_enabled = enabled

@@ -152,6 +152,7 @@ def test_poll_batch_rolls_back_input_and_cursor_on_ingest_failure(
         assert bot.stats.paused is False
         assert bot.diagnostics()["last_admin_action"] is None
         assert bot.chat_kinds == {}
+        assert bot.chat_titles == {}
         messages = [record.getMessage() for record in caplog.records]
         assert not any(message.startswith("stored ") for message in messages)
         assert not any("admin command 'pause' applied" in message for message in messages)
@@ -175,6 +176,7 @@ def test_poll_batch_applies_admin_state_after_commit(
         assert bot.stats.paused is True
         assert bot.diagnostics()["last_admin_action"] == "paused"
         assert bot.chat_kinds == {fixtures.TEST_CHAT: "supergroup"}
+        assert bot.chat_titles == {fixtures.TEST_CHAT: "Synthetic Test Group"}
         await bot.stop()
 
     run(body())

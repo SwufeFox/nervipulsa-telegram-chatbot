@@ -1,14 +1,16 @@
-# 启动雾栖 @linGotFoxbot
+﻿# 启动雾栖 @linGotFoxbot
 #
 #   .\run-fox.ps1              # 正常跑，会真的在 Telegram 里说话
 #   .\run-fox.ps1 -DryRun      # 只收不发，用来观察她想说什么
+#   .\run-fox.ps1 -Tui -DryRun # 打开全屏管理面板，模拟发送
 #   .\run-fox.ps1 -Check       # 只检查配置，不连 Telegram
 #
 # Token 不在这个文件里。第一次跑先设一次环境变量（见下方提示）。
 
 param(
     [switch]$DryRun,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$Tui
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,6 +57,9 @@ if ($Check) {
 }
 elseif ($DryRun) {
     $cliArgs += "--dry-run"
+}
+if ($Tui -and -not $Check) {
+    $cliArgs += "--tui"
 }
 
 Write-Host ""

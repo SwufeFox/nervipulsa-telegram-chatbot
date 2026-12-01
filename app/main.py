@@ -3,8 +3,9 @@
 Runs:
     python -m app.main --check              # validate config, print redacted report
     python -m app.main --replay fixtures/   # offline, scripted model, no network
-    python -m app.main                      # live long polling; TUI opens in a terminal
-    python -m app.main --console            # enable command input (TUI on a terminal)
+    python -m app.main                      # live long polling
+    python -m app.main --tui                # full-screen operator panel
+    python -m app.main --console            # enable the command prompt
     python -m app.main --no-console         # logs only; never read stdin
 
 Live mode requires TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_CHAT_IDS, and a model
@@ -228,13 +229,8 @@ def log_poll_ingress(tick, *, paused: bool) -> None:
         )
 
 
-def _is_tty() -> bool:
-    """True only when stdin is an interactive terminal.
-
-    Checked explicitly rather than trusting `sys.stdin` to exist: under a
-    service wrapper, a pipe, or a test runner it may be None or a closed file.
-    """
-    stream = getattr(sys, "stdin", None)
+def _is_tty(stream: Any) -> bool:
+    """Services, pipes, and test runners may have closed or absent streams."""
     if stream is None:
         return False
     try:
@@ -271,7 +267,7 @@ def log_status(bot, config: AppConfig) -> None:
 
 
 async def run_live(config: AppConfig, system_prompt: str, *,
-                   console_enabled: bool = False) -> int:
+                   console_enabled: bool = False, tui_enabled: bool = False) -> int:
     if not config.telegram_token:
         print("TELEGRAM_BOT_TOKEN is required for live mode", file=sys.stderr)
         return 2
@@ -353,12 +349,8 @@ async def run_live(config: AppConfig, system_prompt: str, *,
         config.max_batch_seconds, config.max_batch_observations,
     )
 
-    # Pausing must not stop polling. `getUpdates` only returns updates newer than
-    # the offset, and Telegram drops unacknowledged batches after ~24h; skipping
-    # the poll while paused would lose messages, not defer them. So a paused bot
-    # keeps ingesting durably and simply decides "silent" for every turn.
+    # The outbox pause leaves polling and durable ingress running.
     offset = store.get_update_cursor()
-    pause_logged = False
     log = logging.getLogger(__name__)
     consecutive_failures = 0
     status_seconds = getattr(config, "log_status_seconds", 0) or 0
@@ -380,11 +372,12 @@ async def run_live(config: AppConfig, system_prompt: str, *,
 
     timer = asyncio.create_task(wake_due_turns())
 
-    # The console is opt-in at the call site (a real terminal), never inferred
-    # inside the poll loop: a test or a redirected run must not end up waiting
-    # on stdin.
     console_task: asyncio.Task[None] | None = None
-    if console_enabled:
+    if tui_enabled:
+        from .panel import run_panel
+
+        console_task = asyncio.create_task(run_panel(bot, config, stop), name="terminal-panel")
+    elif console_enabled:
         console = Console(bot=bot, config=config,
                           level=getattr(logging, config.log_level.upper(), logging.INFO))
         console_task = asyncio.create_task(console.run(stop), name="console")
@@ -394,11 +387,6 @@ async def run_live(config: AppConfig, system_prompt: str, *,
     graceful = False
     try:
         while not stop.is_set():
-            if bot.stats.paused and not pause_logged:
-                print("paused: still recording messages, will not reply")
-                pause_logged = True
-            elif not bot.stats.paused:
-                pause_logged = False
             try:
                 poll_task = asyncio.create_task(bot.poll_once(offset=offset, background=True))
                 stop_task = asyncio.create_task(stop.wait())
@@ -477,10 +465,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay", action="store_true", help="offline replay, no network")
     parser.add_argument("--dry-run", action="store_true", help="never call the send API")
     parser.add_argument("--proactive", action="store_true", help="enable proactive participation")
-    parser.add_argument("--console", dest="console", action="store_true", default=None,
-                        help="enable command input (TUI on a terminal)")
-    parser.add_argument("--no-console", dest="console", action="store_false",
-                        help="never read stdin; logs only")
+    parser.add_argument("--tui", dest="console_mode", action="store_const", const="tui",
+                        help="open the full-screen operator panel on a terminal")
+    parser.add_argument("--console", dest="console_mode", action="store_const", const="prompt",
+                        help="enable the command prompt, including with redirected input")
+    parser.add_argument("--no-console", dest="console_mode", action="store_const", const="off",
+                        help="never read stdin, log output only")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -502,16 +492,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.replay:
         return asyncio.run(replay(config, system_prompt))
 
-    # Interactive by default only when a human is actually at the terminal.
-    # A redirected run (`... | tee log`) must not block on a stdin nobody types
-    # into, and `--console`/`--no-console` always wins.
-    if args.console is None:
-        console_enabled = bool(getattr(config, "console_enabled", True)) and _is_tty()
-    else:
-        console_enabled = args.console
+    terminal = _is_tty(sys.stdin) and _is_tty(sys.stdout)
+    mode = args.console_mode
+    if mode == "tui" and not terminal:
+        parser.error("--tui requires a terminal on both stdin and stdout")
+    if mode is None:
+        mode = "prompt" if config.console_enabled and terminal else "off"
 
     return asyncio.run(run_live(config, system_prompt,
-                                console_enabled=console_enabled))
+                                console_enabled=mode == "prompt", tui_enabled=mode == "tui"))
 
 
 if __name__ == "__main__":

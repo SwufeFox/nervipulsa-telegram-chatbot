@@ -191,6 +191,7 @@ class AutonomousLoop:
         self._retry_after: dict[tuple[int, int | None], float] = {}
         self._locks: dict[tuple[int, int | None], asyncio.Lock] = {}
         self._flush_lock = asyncio.Lock()
+        self.delivery_paused = False
         self._throttled_actions: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._active_topics: dict[tuple[int, int | None], asyncio.Task] = {}
@@ -971,8 +972,13 @@ class AutonomousLoop:
         # write transaction. The list only bounds *work per pass*: without a
         # cap, a chat with a large throttled backlog would fill every pass and
         # the one sendable action from another chat would never be reached.
+        if self.delivery_paused:
+            return
         pending = self._pending_actions_fair()
         for row in pending:
+            # An in-flight send can yield to the operator before the next claim.
+            if self.delivery_paused:
+                break
             action_id = str(row["action_id"])
             # The store re-checks freshness AND the delivery budget inside the
             # same write transaction that flips pending -> sending. Checking

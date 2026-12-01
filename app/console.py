@@ -120,14 +120,14 @@ class Console:
         ("queue [n]", "pending observations, oldest first, with age"),
         ("actions [n]", "recent send intents and how they ended"),
         ("turns", "workflow turns still running"),
-        ("waits", "agent waits that are armed or expired"),
+        ("waits [n]", "active agent waits, with their purpose and deadline"),
         ("intents [n]", "open commitments, source messages, owners, and linked waits"),
         ("memories [n]", "sourced memories and interests in the watched conversation"),
         ("memory <id>", "a watched memory's evidence, current status, and revisions"),
         ("history [n]", "accepted conversation observations in the watched scope"),
         ("stats", "counters since start"),
-        ("pause", "stop replying (ingestion continues)"),
-        ("resume", "start replying again"),
+        ("pause", "hold new sends while recording messages"),
+        ("resume", "resume delivery of eligible replies"),
         ("quit", "shut down cleanly"),
     ]
 
@@ -428,15 +428,16 @@ class Console:
         limit = self._limit(args, default=20)
         import json
 
+        where = " WHERE o.sequence > COALESCE(c.last_processed, 0)"
+        scope = self.watching or ()
+        if scope:
+            where += " AND o.chat_id = ? AND o.topic_id IS ?"
         rows = self.store._query(
             "SELECT o.* FROM observation_events o"
             " LEFT JOIN observation_cursors c"
             "   ON c.chat_id = o.chat_id AND c.topic_id IS o.topic_id"
-            " WHERE o.sequence > COALESCE(c.last_processed, 0)"
-            " ORDER BY o.sequence LIMIT ?", (limit,))
-        if self.watching is not None:
-            rows = [r for r in rows
-                    if (int(r["chat_id"]), r["topic_id"]) == self.watching]
+            + where + " ORDER BY o.sequence LIMIT ?", (*scope, limit),
+        )
         if not rows:
             return ["queue empty"]
         now = time.time()
@@ -455,10 +456,7 @@ class Console:
         if self.store is None:
             return ["no store attached"]
         limit = self._limit(args, default=15)
-        rows = self.store._query(
-            "SELECT * FROM actions ORDER BY created_at DESC LIMIT ?", (limit,))
-        if self.watching is not None:
-            rows = [r for r in rows if int(r["chat_id"]) == self.watching[0]]
+        rows = self.store.recent_actions(scope=self.watching, limit=limit)
         if not rows:
             return ["no send intents yet"]
         now = time.time()
@@ -595,8 +593,14 @@ class Console:
     def cmd_waits(self, args: Sequence[str]) -> Iterable[str]:
         if self.store is None:
             return ["no store attached"]
+        scope = self.watching or ()
+        where = " AND chat_id = ? AND topic_id IS ?" if scope else ""
+        limit = " LIMIT ?" if args else ""
+        params = (*scope, self._limit(args, default=20)) if args else scope
         rows = self.store._query(
-            "SELECT * FROM agent_waits WHERE status = 'active' ORDER BY created_at")
+            "SELECT * FROM agent_waits WHERE status = 'active'" + where
+            + " ORDER BY created_at" + limit, params,
+        )
         if not rows:
             return ["no active waits"]
         now = time.time()
@@ -626,7 +630,7 @@ class Console:
         if not hasattr(self.bot, "pause"):
             return ["this bot cannot be paused"]
         self.bot.pause()
-        return ["paused: still ingesting, will not reply"]
+        return ["delivery paused: still recording messages"]
 
     def cmd_resume(self, args: Sequence[str]) -> Iterable[str]:
         if not hasattr(self.bot, "resume"):

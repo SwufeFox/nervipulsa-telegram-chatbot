@@ -185,6 +185,18 @@ python -m app.main               # live
 anything. The model is still called, the decisions are still recorded, the sends
 are logged instead of performed.
 
+Run `python -m app.main --tui --dry-run` to open the full-screen management
+panel. On Windows, use `.\run-fox.ps1 -Tui -DryRun`. Click a tab or press `1`–`6`
+to switch views. Click a topic, or press `/` to find it by chat title, chat ID,
+or topic ID. In the outbox, press `f` or click a filter to find pending,
+in-flight, failed, or unconfirmed sends. Select a send or memory and press
+`Enter` for details. `Esc` returns to the list. Press `?` for keys,
+`r` to refresh, or `q` to confirm shutdown.
+
+Press `p` to pause or resume sends across all topics. Ingest and autonomous
+decisions continue, and an already claimed send can finish. On resume, the
+outbox rechecks pending sends for freshness, expiry, and delivery limits.
+
 On a TTY, the console starts by default; `--no-console` keeps the run log-only,
 and `--console` forces command input. Type `help` for commands such as `status`,
 `chats`, `watch`, and `intents`. After `watch <chat_id> [topic_id]`, use
@@ -310,7 +322,7 @@ model:
 
 | Command | Effect |
 | --- | --- |
-| `/pause` `/resume` | stop / restart replying (it keeps recording messages while paused) |
+| `/pause` `/resume` | hold or resume new deliveries while messages continue to be recorded |
 | `/proactive on` `/proactive off` | allow or forbid unprompted participation |
 | `/purge` | delete every stored record for this chat |
 | `/stats` `/help` | acknowledged; details go to the log, not the group |

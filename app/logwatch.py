@@ -141,12 +141,12 @@ def status_snapshot(store: Any, *, now: float | None = None,
     ):
         delivered[int(row["chat_id"])] = int(row["n"])
 
-    pending_actions: dict[int, dict[str, Any]] = {}
+    pending_actions: dict[tuple[int, int | None], dict[str, Any]] = {}
     for row in store._query(
-        "SELECT chat_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM actions"
-        " WHERE status = 'pending' GROUP BY chat_id"
+        "SELECT chat_id, topic_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM actions"
+        " WHERE status = 'pending' GROUP BY chat_id, topic_id"
     ):
-        pending_actions[int(row["chat_id"])] = {
+        pending_actions[(int(row["chat_id"]), row["topic_id"])] = {
             "count": int(row["n"]),
             "oldest_age": max(0.0, moment - float(row["oldest"]))
             if row["oldest"] is not None else None,
@@ -160,11 +160,9 @@ def status_snapshot(store: Any, *, now: float | None = None,
         (int(row["chat_id"]), row["topic_id"])
         for row in store._query("SELECT chat_id, topic_id FROM observation_cursors")
     }
-    known |= set(backlog) | set(running) | {
-        (chat_id, None) for chat_id in pending_actions
-    } | {
-        (chat_id, None) for chat_id in delivered
-    }
+    known |= set(backlog) | set(running) | set(pending_actions)
+    known_chats = {chat_id for chat_id, _ in known}
+    known.update((chat_id, None) for chat_id in delivered if chat_id not in known_chats)
 
     keys = known
     scopes = []
@@ -177,8 +175,8 @@ def status_snapshot(store: Any, *, now: float | None = None,
             "oldest_age": backlog.get(key, {}).get("oldest_age"),
             "activations": activations.get(chat_id, 0),
             "delivered": delivered.get(chat_id, 0),
-            "pending_actions": pending_actions.get(chat_id, {}).get("count", 0),
-            "oldest_action_age": pending_actions.get(chat_id, {}).get("oldest_age"),
+            "pending_actions": pending_actions.get(key, {}).get("count", 0),
+            "oldest_action_age": pending_actions.get(key, {}).get("oldest_age"),
             "running": running.get(key),
         }
         scopes.append(entry)
@@ -191,7 +189,7 @@ def status_snapshot(store: Any, *, now: float | None = None,
             "running": sum(1 for s in scopes if s["running"]),
             "activations": sum(activations.values()),
             "delivered": sum(delivered.values()),
-            "pending_actions": sum(s["pending_actions"] for s in scopes),
+            "pending_actions": sum(row["count"] for row in pending_actions.values()),
         },
     }
 

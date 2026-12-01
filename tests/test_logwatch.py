@@ -111,11 +111,15 @@ def test_status_snapshot_counts_unsent_actions_and_budgets(tmp_path):
         assert store.finish_action("a1", "sent", telegram_message_id=7)
         store.prepare_action(action_id="a2", workflow_id=None, chat_id=42,
                              topic_id=None, text="y", observed_through=1)
+        store.prepare_action(action_id="a3", workflow_id=None, chat_id=42,
+                             topic_id=7, text="other topic", observed_through=1)
 
         snapshot = logwatch.status_snapshot(store, now=now)
-        entry = next(s for s in snapshot["scopes"] if s["chat_id"] == 42)
-        assert entry["pending_actions"] == 1, "only a2 is still unsent"
-        assert entry["delivered"] == 1, "only the in-window delivery counts"
+        entries = {scope["topic_id"]: scope for scope in snapshot["scopes"]}
+        assert entries[None]["pending_actions"] == 1
+        assert entries[7]["pending_actions"] == 1
+        assert snapshot["totals"]["pending_actions"] == 2
+        assert entries[None]["delivered"] == 1, "only the in-window delivery counts"
     finally:
         store.close()
 
